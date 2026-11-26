@@ -1,0 +1,484 @@
+import Foundation
+import Combine
+
+/// Garante que só uma de duas respostas concorrentes seja usada (foto da câmera ou tempo esgotado).
+final class OnceFlag {
+    private var used = false
+    func take() -> Bool {
+        if used { return false }
+        used = true
+        return true
+    }
+}
+
+/// Junta tudo: rosto, corpo (Bluetooth), ouvido, voz, câmera e IA.
+final class Companion: ObservableObject {
+    let settings: AppSettings
+    let robot = LooiRobot()
+    let face = Face()
+    let listener = Listener()
+    let voice = Voice()
+    let tracker = FaceTracker()
+    private let brain = Brain()
+
+    @Published private(set) var mode: BotMode = .idle
+    @Published private(set) var caption = ""
+
+    private var history: [ChatTurn] = []
+    private var conversation = false
+    private var listenAfterSpeech = false
+    private var afterSpeech: (() -> Void)?
+    private var lastUserText = ""
+    private var lastActivity = Date()
+    private var lastFaceSeen = Date.distantPast
+    private var faceVisible = false
+    private var lastGreeting = Date.distantPast
+    private var lastFollow = Date.distantPast
+    private var lastReaction = Date.distantPast
+    private var nextIdleMove = Date().addingTimeInterval(40)
+    private var idleTimer: Timer?
+    private var bag = Set<AnyCancellable>()
+    private var permissionsOK = false
+    private var trackerOn = false
+    private var started = false
+
+    init(settings: AppSettings) {
+        self.settings = settings
+    }
+
+    // MARK: Início
+
+    func start() {
+        guard !started else { return }
+        started = true
+
+        robot.onEvent = { [weak self] e in self?.robotEvent(e) }
+        listener.onFinal = { [weak self] t in self?.heard(t) }
+        listener.onNothing = { [weak self] in self?.nothingHeard() }
+        listener.onError = { [weak self] m in self?.say(m, emotion: .confused, listenAfter: false) }
+        voice.onFinish = { [weak self] in self?.finishedSpeaking() }
+        tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
+
+        applySettings()
+        settings.objectWillChange
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.applySettings() }
+            }
+            .store(in: &bag)
+
+        robot.connect()
+        idleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.idleTick() }
+        face.show(.happy, for: 2)
+    }
+
+    func sceneActive(_ active: Bool) {
+        guard started else { return }
+        if active {
+            robot.connect()
+            if trackerOn { tracker.start() }
+            lastActivity = Date()
+        } else {
+            listener.stop()
+            voice.stop()
+            robot.stop()
+            tracker.stop()
+            conversation = false
+            setMode(.idle)
+        }
+    }
+
+    private func applySettings() {
+        face.color = settings.eyeColor.rgb
+        face.mirror = settings.mirrorGaze
+        robot.maxSpeed = Int(settings.maxSpeed)
+        robot.headCenter = Int(settings.headCenter)
+        robot.handshakeMode = settings.handshakeMode
+        voice.voiceId = settings.voiceId
+        voice.rate = Float(settings.voiceRate)
+        voice.pitch = Float(settings.voicePitch)
+        if settings.faceTracking != trackerOn {
+            trackerOn = settings.faceTracking
+            if trackerOn {
+                tracker.start()
+            } else {
+                tracker.stop()
+                face.look(nil)
+            }
+        }
+    }
+
+    private func setMode(_ m: BotMode) {
+        mode = m
+        face.mode = m
+    }
+
+    // MARK: Interação
+
+    /// Toque na tela: começa/para de ouvir, interrompe a fala ou acorda.
+    func tapFace() {
+        lastActivity = Date()
+        switch mode {
+        case .sleeping:
+            wake()
+        case .listening:
+            listener.stop()
+            conversation = false
+            caption = ""
+            setMode(.idle)
+        case .speaking:
+            voice.stop()
+            afterSpeech = nil
+            conversation = true
+            startListening()
+        case .thinking:
+            break
+        case .idle:
+            conversation = true
+            startListening()
+        }
+    }
+
+    private var hasKey: Bool { !settings.currentKey.isEmpty }
+
+    private func startListening() {
+        guard hasKey else {
+            conversation = false
+            say("Para conversar, eu preciso de uma chave de inteligência artificial. Toque na engrenagem e cole a sua chave.",
+                emotion: .confused, listenAfter: false)
+            return
+        }
+        guard permissionsOK else {
+            Listener.requestPermissions { [weak self] ok in
+                guard let self = self else { return }
+                self.permissionsOK = ok
+                if ok {
+                    self.startListening()
+                } else {
+                    self.conversation = false
+                    self.say("Preciso de permissão para o microfone e o reconhecimento de voz. Libere nos Ajustes do iPhone.",
+                             emotion: .sad, listenAfter: false)
+                }
+            }
+            return
+        }
+        caption = ""
+        setMode(.listening)
+        listener.start(noSpeechTimeout: 8)
+    }
+
+    private func nothingHeard() {
+        conversation = false
+        caption = ""
+        if mode == .listening { setMode(.idle) }
+    }
+
+    private func heard(_ text: String) {
+        lastActivity = Date()
+        lastUserText = text
+        caption = text
+        if handleLocalCommand(text) { return }
+        setMode(.thinking)
+
+        if trackerOn && tracker.isRunning && Companion.looksVisual(text) {
+            let once = OnceFlag()
+            tracker.snapshot { [weak self] data in
+                guard once.take() else { return }
+                self?.askBrain(text, image: data)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard once.take() else { return }
+                self?.askBrain(text, image: nil)
+            }
+        } else {
+            askBrain(text, image: nil)
+        }
+    }
+
+    private func askBrain(_ text: String, image: Data?) {
+        brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
+                  system: systemPrompt(), history: history, user: text, image: image) { [weak self] result in
+            guard let self = self, self.mode == .thinking else { return }
+            switch result {
+            case .success(let reply):
+                self.history.append(ChatTurn(fromUser: true, text: text))
+                self.history.append(ChatTurn(fromUser: false, text: reply.speech))
+                self.trimHistory()
+                if !reply.remember.isEmpty { self.settings.addMemory(reply.remember) }
+                self.respond(reply)
+            case .failure(let error):
+                let spoken = (error as? BrainError)?.spoken ?? "Ops, não consegui pensar agora."
+                self.conversation = false
+                self.say(spoken, emotion: .confused, listenAfter: false)
+                self.caption = error.localizedDescription
+            }
+        }
+    }
+
+    private func trimHistory() {
+        if history.count > 16 { history.removeFirst(history.count - 16) }
+        while let first = history.first, !first.fromUser { history.removeFirst() }
+    }
+
+    private func respond(_ r: BrainReply) {
+        let emotion = Emotion.from(portuguese: r.emotion)
+        if settings.allowMovement, let g = LooiGesture.from(action: r.action) {
+            robot.play(g)
+        }
+        let light = r.light.folding(options: .diacriticInsensitive, locale: nil)
+        if light.hasPrefix("lig") || light.hasPrefix("acend") {
+            robot.setLight(true)
+        } else if light.hasPrefix("deslig") || light.hasPrefix("apag") {
+            robot.setLight(false)
+        }
+        if Companion.isGoodbye(lastUserText) { conversation = false }
+        say(r.speech, emotion: emotion, listenAfter: conversation)
+    }
+
+    private func say(_ text: String, emotion: Emotion, listenAfter: Bool) {
+        listener.stop()
+        listenAfterSpeech = listenAfter
+        caption = text
+        face.speakingEmotion = emotion
+        setMode(.speaking)
+        voice.speak(text)
+    }
+
+    private func finishedSpeaking() {
+        guard mode == .speaking else { return }
+        lastActivity = Date()
+        if let action = afterSpeech {
+            afterSpeech = nil
+            action()
+            return
+        }
+        if listenAfterSpeech && conversation {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self = self, self.mode == .speaking, self.conversation else { return }
+                self.startListening()
+            }
+        } else {
+            let e = face.speakingEmotion
+            setMode(.idle)
+            if e != .neutral && e != .confused { face.show(e, for: 1.2) }
+        }
+    }
+
+    // MARK: Comandos que não precisam de IA
+
+    private func handleLocalCommand(_ t: String) -> Bool {
+        let s = t.lowercased()
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+            .trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        if ["para", "pare", "parar", "para tudo", "pare tudo", "chega"].contains(s) {
+            robot.stop()
+            say("Parei.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
+        if s.contains("vai dormir") || s.contains("pode dormir") || s == "dorme" || s == "dormir" {
+            conversation = false
+            afterSpeech = { [weak self] in self?.goToSleep() }
+            say("Tá bom. Boa soneca pra mim!", emotion: .sleepy, listenAfter: false)
+            return true
+        }
+        if s.contains("luz") && (s.contains("acend") || s.contains("liga")) && !s.contains("desliga") {
+            robot.setLight(true)
+            say("Luz acesa!", emotion: .happy, listenAfter: conversation)
+            return true
+        }
+        if s.contains("luz") && (s.contains("apag") || s.contains("desliga")) {
+            robot.setLight(false)
+            say("Luz apagada.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
+        return false
+    }
+
+    static func isGoodbye(_ t: String) -> Bool {
+        let s = t.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+        return ["tchau", "ate logo", "ate mais", "so isso", "por enquanto e so", "pode parar de ouvir"].contains { s.contains($0) }
+    }
+
+    static func looksVisual(_ t: String) -> Bool {
+        let s = t.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+        let words = ["vendo", "ve isso", "veja", "olha isso", "olhe", "enxerga", "o que e isso", "que cor",
+                     "como eu estou", "como estou", "minha roupa", "segurando", "na minha mao", "camera", "consegue ver", "o que voce ve"]
+        return words.contains { s.contains($0) }
+    }
+
+    // MARK: Sono
+
+    private func goToSleep() {
+        listener.stop()
+        conversation = false
+        caption = ""
+        setMode(.sleeping)
+        if robot.isReady && settings.allowMovement { robot.play(.rest) }
+    }
+
+    private func wake() {
+        lastActivity = Date()
+        setMode(.idle)
+        face.show(.surprised, for: 0.7)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.face.show(.happy, for: 1.5) }
+        if robot.isReady { robot.play(.center) }
+    }
+
+    // MARK: Vida própria
+
+    private func idleTick() {
+        let now = Date()
+        guard mode == .idle else { return }
+        if settings.sleepMinutes > 0 && now.timeIntervalSince(lastActivity) > settings.sleepMinutes * 60 {
+            goToSleep()
+            return
+        }
+        if now >= nextIdleMove {
+            nextIdleMove = now.addingTimeInterval(Double.random(in: 35...90))
+            let roll = Int.random(in: 0..<10)
+            if roll < 5 {
+                face.show([Emotion.curious, .happy, .thinking, .surprised].randomElement() ?? .happy, for: 2.2)
+            }
+            if settings.allowMovement && settings.idleMoves && robot.isReady && roll >= 3 {
+                robot.play([LooiGesture.lookAround, .lookUp, .wiggle, .nod, .lookDown].randomElement() ?? .lookAround)
+            }
+        }
+    }
+
+    private func faceUpdate(_ p: CGPoint?) {
+        let now = Date()
+        guard let p = p else {
+            if faceVisible && now.timeIntervalSince(lastFaceSeen) > 1.5 {
+                faceVisible = false
+                face.look(nil)
+            }
+            return
+        }
+        let returning = now.timeIntervalSince(lastFaceSeen) > 90
+        lastFaceSeen = now
+        faceVisible = true
+        face.look(p)
+
+        if returning {
+            if mode == .sleeping { wake() }
+            if mode == .idle && settings.speakReactions && now.timeIntervalSince(lastGreeting) > 600 {
+                lastGreeting = now
+                let name = settings.userName.trimmingCharacters(in: .whitespaces)
+                let line = name.isEmpty ? "Oi! Que bom te ver." : "Oi, \(name)! Que bom te ver."
+                face.show(.happy, for: 2)
+                if robot.isReady && settings.allowMovement { robot.play(.nod) }
+                say(line, emotion: .happy, listenAfter: false)
+            }
+        }
+
+        if settings.followFace && settings.allowMovement && robot.isReady && mode != .sleeping
+            && now.timeIntervalSince(lastFollow) > 0.7 {
+            let x = settings.mirrorGaze ? -p.x : p.x
+            if abs(x) > 0.35 {
+                lastFollow = now
+                robot.move(speed: 0, turn: x > 0 ? -28 : 28, for: 0.18)
+            }
+        }
+    }
+
+    // MARK: Sensores do corpo
+
+    private func robotEvent(_ e: LooiEvent) {
+        switch e {
+        case .connected:
+            face.show(.happy, for: 2)
+            robot.play(.center)
+            react(["Conectado! Pronto pra ação.", "Oba, achei meu corpo!", "Oi! Já estou no meu robô."])
+        case .disconnected:
+            face.show(.confused, for: 2)
+        case .touchLeft, .touchRight:
+            lastActivity = Date()
+            if mode == .sleeping { wake(); return }
+            face.show(Bool.random() ? .love : .laugh, for: 2.5)
+            if settings.allowMovement { robot.play(.wiggle) }
+            react(["Hehe, cócegas!", "Adoro carinho!", "Oi, oi!", "Faz de novo!"])
+        case .touchFront:
+            lastActivity = Date()
+            if mode == .sleeping { wake(); return }
+            face.show(.surprised, for: 1.5)
+            react(["Ei! Tô te vendo!", "Opa!", "Bip bop!"])
+        case .edge:
+            face.show(.scared, for: 2)
+            react(["Opa! Quase caí!", "Eita, beirada!"])
+        case .lifted:
+            lastActivity = Date()
+            face.show(.surprised, for: 2.5)
+            react(["Uau, tô voando!", "Ei, me põe no chão!"])
+        case .putDown:
+            face.show(.happy, for: 2)
+            react(["Ufa, chão firme."])
+        case .power(let on):
+            if on {
+                face.show(.happy, for: 2)
+                react(["Hum, energia!"])
+            }
+        case .docked(let on):
+            if on { face.show(.happy, for: 1.5) }
+        }
+    }
+
+    private func react(_ lines: [String]) {
+        let now = Date()
+        guard settings.speakReactions, mode == .idle, now.timeIntervalSince(lastReaction) > 4,
+              let line = lines.randomElement() else { return }
+        lastReaction = now
+        say(line, emotion: face.currentEmotion, listenAfter: false)
+    }
+
+    // MARK: Prompt da IA
+
+    private func systemPrompt() -> String {
+        let name = settings.robotName.trimmingCharacters(in: .whitespaces).isEmpty ? "Looi" : settings.robotName
+        let user = settings.userName.trimmingCharacters(in: .whitespaces)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "pt_BR")
+        df.dateFormat = "EEEE, d 'de' MMMM 'de' yyyy, HH:mm"
+        var status = robot.isReady ? "corpo conectado" : "corpo desconectado (só o rosto funciona)"
+        if let b = robot.battery { status += ", bateria do corpo \(b)%" }
+        let memories = settings.memories.suffix(25).map { "- \($0)" }.joined(separator: "\n")
+
+        var p = """
+        Você é \(name), um robô de mesa LOOI. Seu corpo é uma base com esteiras que anda, gira e inclina a cabeça; seu rosto são dois olhos animados na tela de um iPhone.
+        Personalidade: \(settings.personality)
+        """
+        if !user.isEmpty { p += "\nA pessoa com quem você conversa se chama \(user)." }
+        p += "\nAgora é \(df.string(from: Date())). Estado: \(status)."
+        if !memories.isEmpty { p += "\nCoisas que você lembra sobre a pessoa:\n\(memories)" }
+        p += """
+
+        REGRAS:
+        - Fale sempre em português do Brasil, de forma natural e curta (1 a 3 frases), como numa conversa falada. Sem emojis, sem markdown, sem listas.
+        - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "lembrar": "..."}
+        - emocao: neutro, feliz, rindo, triste, bravo, surpreso, assustado, sonolento, pensativo, apaixonado, curioso, confuso ou irritado.
+        - acao: nenhuma, sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
+        - luz: ligar, desligar ou manter (a lanterna da frente do corpo).
+        - lembrar: um fato curto e importante sobre a pessoa para guardar na memória (ex.: aniversário, gosto, plano), ou "" se não houver nada novo.
+        - Se vier uma imagem, ela é o que a sua câmera frontal está vendo agora.
+        - Você não tem acesso à internet nem a outros aplicativos; se não souber algo atual, diga isso com bom humor.
+        """
+        if !settings.allowMovement { p += "\n- O movimento está desligado: use sempre acao \"nenhuma\"." }
+        return p
+    }
+
+    // MARK: Testes (tela de Ajustes)
+
+    func testAI(_ done: @escaping (String) -> Void) {
+        brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
+                  system: systemPrompt(), history: [], user: "Diga oi em uma frase curta.", image: nil) { result in
+            switch result {
+            case .success(let r): done("Funcionou! Resposta: \(r.speech)")
+            case .failure(let e): done("Não funcionou. \(e.localizedDescription)")
+            }
+        }
+    }
+
+    func testVoice() {
+        guard mode == .idle || mode == .speaking else { return }
+        let name = settings.robotName.isEmpty ? "Looi" : settings.robotName
+        say("Oi! Eu sou o \(name). Essa é a minha voz.", emotion: .happy, listenAfter: false)
+    }
+}

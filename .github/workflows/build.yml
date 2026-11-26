@@ -1,0 +1,66 @@
+name: Gerar app (IPA)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mostrar versão do Xcode
+        run: xcodebuild -version
+
+      - name: Instalar XcodeGen
+        run: brew install xcodegen
+
+      - name: Gerar projeto Xcode
+        run: xcodegen generate
+
+      - name: Compilar (sem assinatura)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project LooiLivre.xcodeproj \
+            -scheme LooiLivre \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" || true
+          test -d build/Build/Products/Release-iphoneos/LooiLivre.app
+
+      - name: Mostrar erros (se houver)
+        if: failure()
+        run: grep -n -B2 -A6 "error:" build.log | head -300 || true
+
+      - name: Empacotar IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/LooiLivre.app Payload/
+          zip -qry LooiLivre.ipa Payload
+          ls -la LooiLivre.ipa
+
+      - name: Guardar IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LooiLivre-ipa
+          path: LooiLivre.ipa
+
+      - name: Publicar na página de Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Looi Livre (build ${{ github.run_number }})
+          files: LooiLivre.ipa
+          body: Baixe o arquivo LooiLivre.ipa abaixo e instale com o Sideloadly.

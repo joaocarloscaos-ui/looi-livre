@@ -1,0 +1,192 @@
+import Foundation
+import Combine
+import Security
+
+// MARK: - Cores
+
+struct RGB: Equatable {
+    var r: Double
+    var g: Double
+    var b: Double
+
+    init(_ r: Double, _ g: Double, _ b: Double) {
+        self.r = r
+        self.g = g
+        self.b = b
+    }
+
+    func mix(_ o: RGB, _ t: Double) -> RGB {
+        let k = max(0, min(1, t))
+        return RGB(r + (o.r - r) * k, g + (o.g - g) * k, b + (o.b - b) * k)
+    }
+}
+
+enum EyeColor: String, CaseIterable, Identifiable {
+    case ciano, azul, verde, rosa, laranja, roxo, branco
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .ciano: return "Ciano"
+        case .azul: return "Azul"
+        case .verde: return "Verde"
+        case .rosa: return "Rosa"
+        case .laranja: return "Laranja"
+        case .roxo: return "Roxo"
+        case .branco: return "Branco"
+        }
+    }
+
+    var rgb: RGB {
+        switch self {
+        case .ciano: return RGB(0.20, 0.90, 1.00)
+        case .azul: return RGB(0.25, 0.55, 1.00)
+        case .verde: return RGB(0.30, 1.00, 0.55)
+        case .rosa: return RGB(1.00, 0.40, 0.75)
+        case .laranja: return RGB(1.00, 0.62, 0.20)
+        case .roxo: return RGB(0.70, 0.45, 1.00)
+        case .branco: return RGB(0.95, 0.97, 1.00)
+        }
+    }
+}
+
+enum AIProvider: String, CaseIterable, Identifiable {
+    case gemini, openai
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .gemini: return "Google Gemini (tem opção grátis)"
+        case .openai: return "OpenAI (API do ChatGPT)"
+        }
+    }
+}
+
+// MARK: - Chaveiro (guarda as chaves de IA com segurança)
+
+enum Keychain {
+    private static let service = "LooiLivre"
+
+    static func set(_ value: String, for account: String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(base as CFDictionary)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var add = base
+        add[kSecValueData as String] = Data(trimmed.utf8)
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    static func get(_ account: String) -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data {
+            return String(decoding: data, as: UTF8.self)
+        }
+        return ""
+    }
+}
+
+// MARK: - Ajustes
+
+final class AppSettings: ObservableObject {
+    private let d = UserDefaults.standard
+
+    static let defaultPersonality = "Você é um robozinho de mesa curioso, carinhoso e bem-humorado. Fala como um pet inteligente e divertido, mas também ajuda de verdade com dúvidas, ideias, lembretes e conversas."
+
+    @Published var robotName: String { didSet { d.set(robotName, forKey: "robotName") } }
+    @Published var userName: String { didSet { d.set(userName, forKey: "userName") } }
+    @Published var personality: String { didSet { d.set(personality, forKey: "personality") } }
+
+    @Published var provider: AIProvider { didSet { d.set(provider.rawValue, forKey: "provider") } }
+    @Published var geminiModel: String { didSet { d.set(geminiModel, forKey: "geminiModel") } }
+    @Published var openAIModel: String { didSet { d.set(openAIModel, forKey: "openAIModel") } }
+    @Published var geminiKey: String { didSet { Keychain.set(geminiKey, for: "gemini") } }
+    @Published var openAIKey: String { didSet { Keychain.set(openAIKey, for: "openai") } }
+
+    @Published var voiceId: String { didSet { d.set(voiceId, forKey: "voiceId") } }
+    @Published var voiceRate: Double { didSet { d.set(voiceRate, forKey: "voiceRate") } }
+    @Published var voicePitch: Double { didSet { d.set(voicePitch, forKey: "voicePitch") } }
+
+    @Published var eyeColor: EyeColor { didSet { d.set(eyeColor.rawValue, forKey: "eyeColor") } }
+    @Published var speakReactions: Bool { didSet { d.set(speakReactions, forKey: "speakReactions") } }
+    @Published var sleepMinutes: Double { didSet { d.set(sleepMinutes, forKey: "sleepMinutes") } }
+
+    @Published var faceTracking: Bool { didSet { d.set(faceTracking, forKey: "faceTracking") } }
+    @Published var mirrorGaze: Bool { didSet { d.set(mirrorGaze, forKey: "mirrorGaze") } }
+    @Published var followFace: Bool { didSet { d.set(followFace, forKey: "followFace") } }
+
+    @Published var allowMovement: Bool { didSet { d.set(allowMovement, forKey: "allowMovement") } }
+    @Published var idleMoves: Bool { didSet { d.set(idleMoves, forKey: "idleMoves") } }
+    @Published var maxSpeed: Double { didSet { d.set(maxSpeed, forKey: "maxSpeed") } }
+    @Published var headCenter: Double { didSet { d.set(headCenter, forKey: "headCenter") } }
+    @Published var handshakeMode: Int { didSet { d.set(handshakeMode, forKey: "handshakeMode") } }
+
+    @Published var memories: [String] { didSet { d.set(memories, forKey: "memories") } }
+
+    init() {
+        let d = UserDefaults.standard
+        robotName = d.string(forKey: "robotName") ?? "Looi"
+        userName = d.string(forKey: "userName") ?? ""
+        personality = d.string(forKey: "personality") ?? AppSettings.defaultPersonality
+
+        provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "") ?? .gemini
+        geminiModel = d.string(forKey: "geminiModel") ?? "gemini-3.5-flash-lite"
+        openAIModel = d.string(forKey: "openAIModel") ?? "gpt-6-luna"
+        geminiKey = Keychain.get("gemini")
+        openAIKey = Keychain.get("openai")
+
+        voiceId = d.string(forKey: "voiceId") ?? ""
+        voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.52
+        voicePitch = d.object(forKey: "voicePitch") as? Double ?? 1.25
+
+        eyeColor = EyeColor(rawValue: d.string(forKey: "eyeColor") ?? "") ?? .ciano
+        speakReactions = d.object(forKey: "speakReactions") as? Bool ?? true
+        sleepMinutes = d.object(forKey: "sleepMinutes") as? Double ?? 5
+
+        faceTracking = d.object(forKey: "faceTracking") as? Bool ?? true
+        mirrorGaze = d.object(forKey: "mirrorGaze") as? Bool ?? false
+        followFace = d.object(forKey: "followFace") as? Bool ?? false
+
+        allowMovement = d.object(forKey: "allowMovement") as? Bool ?? true
+        idleMoves = d.object(forKey: "idleMoves") as? Bool ?? true
+        maxSpeed = d.object(forKey: "maxSpeed") as? Double ?? 50
+        headCenter = d.object(forKey: "headCenter") as? Double ?? 135
+        handshakeMode = d.object(forKey: "handshakeMode") as? Int ?? 0
+
+        memories = d.stringArray(forKey: "memories") ?? []
+    }
+
+    var currentKey: String {
+        (provider == .gemini ? geminiKey : openAIKey).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var currentModel: String {
+        let m = (provider == .gemini ? geminiModel : openAIModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !m.isEmpty { return m }
+        return provider == .gemini ? "gemini-3.5-flash-lite" : "gpt-6-luna"
+    }
+
+    func addMemory(_ fact: String) {
+        let f = fact.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard f.count > 3 else { return }
+        if memories.contains(where: { $0.caseInsensitiveCompare(f) == .orderedSame }) { return }
+        var list = memories
+        list.append(f)
+        if list.count > 40 { list.removeFirst(list.count - 40) }
+        memories = list
+    }
+}
