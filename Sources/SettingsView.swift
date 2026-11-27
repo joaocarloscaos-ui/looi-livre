@@ -7,6 +7,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var testResult = ""
     @State private var testing = false
+    @State private var newShortcut = ""
 
     private let voices = Voice.portugueseVoices()
 
@@ -23,6 +24,8 @@ struct SettingsView: View {
                         .font(.caption)
                 }
                 voiceSection
+                homeSection
+                RemindersSection(reminders: bot.reminders)
                 cameraSection
                 movementSection
                 memorySection
@@ -82,6 +85,7 @@ struct SettingsView: View {
             if !testResult.isEmpty {
                 Text(testResult).font(.footnote)
             }
+            Toggle("Pesquisar no Google (clima, notícias, resultados)", isOn: $s.webSearch)
         } header: {
             Text("Inteligência artificial")
         } footer: {
@@ -135,7 +139,27 @@ struct SettingsView: View {
 
     private var voiceSection: some View {
         Section {
-            Picker("Voz", selection: $s.voiceId) {
+            Toggle("Voz natural do Gemini", isOn: $s.geminiVoiceOn)
+            if s.geminiVoiceOn {
+                Picker("Voz do Gemini", selection: $s.geminiVoice) {
+                    ForEach(Voice.geminiVoices) { v in
+                        Text(v.label).tag(v.name)
+                    }
+                }
+                HStack {
+                    Text("Modelo de voz")
+                    TextField("gemini-3.1-flash-tts-preview", text: $s.ttsModel)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                if s.geminiKey.isEmpty {
+                    Text("A voz do Gemini usa a chave do Gemini (seção Inteligência artificial).")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            Picker("Voz do iPhone (reserva)", selection: $s.voiceId) {
                 Text("Automática").tag("")
                 ForEach(voices, id: \.identifier) { v in
                     Text("\(v.name) \(qualityLabel(v))").tag(v.identifier)
@@ -153,7 +177,7 @@ struct SettingsView: View {
         } header: {
             Text("Voz")
         } footer: {
-            Text("Para uma voz mais natural: Ajustes do iPhone > Acessibilidade > Conteúdo Falado > Vozes > Português (Brasil) e baixe uma voz \"Aprimorada\" ou \"Premium\". Depois escolha aqui.")
+            Text("A voz do Gemini é mais natural e amigável, mas precisa de internet e leva um segundinho a mais. Se ela falhar, o robô usa a voz do iPhone. Dica: em Ajustes do iPhone > Acessibilidade > Conteúdo Falado > Vozes > Português (Brasil), baixe uma voz \"Aprimorada\" para a reserva ficar melhor.")
         }
     }
 
@@ -162,6 +186,33 @@ struct SettingsView: View {
         case .premium: return "(premium)"
         case .enhanced: return "(aprimorada)"
         default: return v.language == "pt-BR" ? "" : "(\(v.language))"
+        }
+    }
+
+    private var homeSection: some View {
+        Section {
+            ForEach(Array(s.homeShortcuts.enumerated()), id: \.offset) { item in
+                Label(item.element, systemImage: "house")
+            }
+            .onDelete { offsets in
+                var list = s.homeShortcuts
+                list.remove(atOffsets: offsets)
+                s.homeShortcuts = list
+            }
+            HStack {
+                TextField("Nome exato do atalho", text: $newShortcut)
+                Button("Adicionar") {
+                    let n = newShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !n.isEmpty, !s.homeShortcuts.contains(n) else { return }
+                    s.homeShortcuts = s.homeShortcuts + [n]
+                    newShortcut = ""
+                }
+            }
+            Link("Abrir o app Atalhos", destination: URL(string: "shortcuts://")!)
+        } header: {
+            Text("Casa inteligente")
+        } footer: {
+            Text("1) No app Atalhos do iPhone, crie um atalho para cada comando, por exemplo \"Ligar luz da sala\", usando a cena do Smart Life ou o app Casa. 2) Escreva aqui o nome exato do atalho. 3) Diga \"Hey Looi, ligar luz da sala\". O iPhone abre o Atalhos por um instante e volta sozinho.")
         }
     }
 
@@ -247,5 +298,42 @@ struct WakeDiagnostics: View {
                 .lineLimit(3)
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Lista de lembretes e timers ativos.
+struct RemindersSection: View {
+    @ObservedObject var reminders: Reminders
+
+    private var formatter: DateFormatter {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "pt_BR")
+        f.dateFormat = "dd/MM 'às' HH:mm"
+        return f
+    }
+
+    var body: some View {
+        Section {
+            if reminders.items.isEmpty {
+                Text("Nenhum. Diga, por exemplo: \"Hey Looi, me lembra de ligar para o cliente às 15h\" ou \"Hey Looi, timer de 10 minutos\".")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(reminders.items) { r in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(r.text, systemImage: r.isTimer ? "timer" : "bell")
+                        Text(formatter.string(from: r.date)).font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                .onDelete { offsets in
+                    let ids = offsets.map { reminders.items[$0].id }
+                    ids.forEach { reminders.remove($0) }
+                }
+            }
+        } header: {
+            Text("Lembretes e timers")
+        } footer: {
+            Text("Com o app aberto, o robô fala o lembrete. Com o app fechado, chega um aviso no iPhone.")
+        }
     }
 }

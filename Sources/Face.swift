@@ -130,6 +130,9 @@ struct FaceFrame {
     var color: RGB
     var heart: CGFloat
     var talk: CGFloat
+    var talkAmp: CGFloat
+    var dreamSymbol: String
+    var dreamAlpha: CGFloat
     var time: Double
     var mode: BotMode
     var emotion: Emotion
@@ -141,6 +144,8 @@ final class Face {
     var mirror = false
     var mode: BotMode = .idle
     var speakingEmotion: Emotion = .neutral
+    /// Volume real da fala (0 a 1) ou -1 quando não dá para medir.
+    var levelProvider: (() -> CGFloat)?
 
     private var transient: Emotion?
     private var transientUntil = Date.distantPast
@@ -160,6 +165,16 @@ final class Face {
     private var lookPoint: CGPoint?
     private var lookTime = Date.distantPast
     private let born = Date()
+    private var amp: CGFloat = 0
+    private var dreamStart: Date?
+    private var nextDream = Date().addingTimeInterval(6)
+    private var dreamSymbol = "star.fill"
+
+    static let dreamSymbols = ["star.fill", "moon.stars.fill", "fish.fill", "bird.fill", "pawprint.fill", "heart.fill",
+                               "cloud.sun.fill", "car.fill", "airplane", "gamecontroller.fill", "leaf.fill",
+                               "birthday.cake.fill", "bolt.fill", "sailboat.fill", "tortoise.fill", "hare.fill",
+                               "music.note", "house.fill", "globe.americas.fill", "sparkles", "balloon.fill",
+                               "camera.macro", "sun.max.fill", "snowflake", "football.fill"]
 
     func show(_ e: Emotion, for seconds: TimeInterval) {
         transient = e
@@ -253,9 +268,36 @@ final class Face {
         }
 
         talk += ((mode == .speaking ? 1 : 0) - talk) * smooth(dt, 8)
+        let elapsed = now.timeIntervalSince(born)
+        let lv = mode == .speaking ? (levelProvider?() ?? -1) : -1
+        let targetAmp: CGFloat = lv >= 0 ? lv : CGFloat(0.5 + 0.5 * sin(elapsed * 13))
+        amp += (targetAmp - amp) * smooth(dt, 18)
+
+        // Sonhos: enquanto dorme, aparecem balões com imagens.
+        var dreamAlpha: CGFloat = 0
+        if mode == .sleeping {
+            if dreamStart == nil && now >= nextDream {
+                dreamStart = now
+                dreamSymbol = Face.dreamSymbols.randomElement() ?? "star.fill"
+            }
+            if let ds = dreamStart {
+                let e = now.timeIntervalSince(ds)
+                let total = 5.5
+                if e > total {
+                    dreamStart = nil
+                    nextDream = now.addingTimeInterval(Double.random(in: 7...15))
+                } else {
+                    dreamAlpha = CGFloat(min(1, min(e / 0.9, (total - e) / 0.9)))
+                }
+            }
+        } else {
+            dreamStart = nil
+            nextDream = now.addingTimeInterval(6)
+        }
 
         return FaceFrame(left: left, right: right, gaze: gaze, blink: blink, color: curColor,
-                         heart: heart, talk: talk, time: now.timeIntervalSince(born), mode: mode, emotion: emo)
+                         heart: heart, talk: talk, talkAmp: amp, dreamSymbol: dreamSymbol, dreamAlpha: dreamAlpha,
+                         time: elapsed, mode: mode, emotion: emo)
     }
 }
 
@@ -270,7 +312,7 @@ enum FaceRenderer {
         let cy = H / 2 - base * 0.08
         let col = Color(red: f.color.r, green: f.color.g, blue: f.color.b)
         let t = f.time
-        let talkScale = 1 - 0.08 * f.talk * CGFloat(0.5 + 0.5 * sin(t * 13))
+        let talkScale = 1 - 0.1 * f.talk * f.talkAmp
         let laughDy: CGFloat = f.emotion == .laugh ? CGFloat(sin(t * 18)) * base * 0.03 : 0
         let gx = f.gaze.x * base * 0.55
         let gy = -f.gaze.y * base * 0.35
@@ -362,6 +404,40 @@ enum FaceRenderer {
         default:
             break
         }
+
+        if f.dreamAlpha > 0.01 {
+            drawDream(f, in: &ctx, cx: cx, cy: cy, base: base, spacing: spacing, col: col)
+        }
+    }
+
+    /// Balão de sonho com uma imagem, à esquerda dos olhos.
+    static func drawDream(_ f: FaceFrame, in ctx: inout GraphicsContext, cx: CGFloat, cy: CGFloat,
+                          base: CGFloat, spacing: CGFloat, col: Color) {
+        let a = Double(f.dreamAlpha)
+        let bubble = CGPoint(x: cx - spacing - base * 0.95, y: cy - base * 0.55)
+        let r = base * 0.42
+        // Bolinhas que ligam a cabeça ao balão
+        let start = CGPoint(x: cx - spacing - base * 0.35, y: cy - base * 0.15)
+        for i in 0..<3 {
+            let k = CGFloat(i + 1) / 4
+            let p = CGPoint(x: start.x + (bubble.x - start.x) * k, y: start.y + (bubble.y - start.y) * k + r * 0.4 * k)
+            let d = base * (0.04 + 0.025 * CGFloat(i))
+            ctx.fill(Path(ellipseIn: CGRect(x: p.x - d, y: p.y - d, width: d * 2, height: d * 2)),
+                     with: .color(col.opacity(0.55 * a)))
+        }
+        // Nuvem
+        var cloud = Path()
+        cloud.addEllipse(in: CGRect(x: bubble.x - r * 1.25, y: bubble.y - r * 0.8, width: r * 2.5, height: r * 1.6))
+        cloud.addEllipse(in: CGRect(x: bubble.x - r * 1.0, y: bubble.y - r * 1.15, width: r * 1.2, height: r * 1.1))
+        cloud.addEllipse(in: CGRect(x: bubble.x - r * 0.1, y: bubble.y - r * 1.05, width: r * 1.15, height: r * 1.0))
+        ctx.fill(cloud, with: .color(col.opacity(0.16 * a)))
+        // Imagem do sonho (flutuando de leve)
+        let bob = CGFloat(sin(f.time * 2)) * r * 0.06
+        let side = r * 1.05
+        let rect = CGRect(x: bubble.x - side / 2, y: bubble.y - side / 2 + bob - r * 0.05, width: side, height: side)
+        var img = ctx.resolve(Image(systemName: f.dreamSymbol))
+        img.shading = .color(col.opacity(a))
+        ctx.draw(img, in: rect)
     }
 
     static func heartPath(center c: CGPoint, size s: CGFloat) -> Path {

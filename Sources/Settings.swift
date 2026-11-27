@@ -138,6 +138,12 @@ final class AppSettings: ObservableObject {
 
     @Published var memories: [String] { didSet { d.set(memories, forKey: "memories") } }
 
+    @Published var geminiVoiceOn: Bool { didSet { d.set(geminiVoiceOn, forKey: "geminiVoiceOn") } }
+    @Published var geminiVoice: String { didSet { d.set(geminiVoice, forKey: "geminiVoice") } }
+    @Published var ttsModel: String { didSet { d.set(ttsModel, forKey: "ttsModel") } }
+    @Published var webSearch: Bool { didSet { d.set(webSearch, forKey: "webSearch") } }
+    @Published var homeShortcuts: [String] { didSet { d.set(homeShortcuts, forKey: "homeShortcuts") } }
+
     init() {
         let d = UserDefaults.standard
         robotName = d.string(forKey: "robotName") ?? "Looi"
@@ -151,8 +157,8 @@ final class AppSettings: ObservableObject {
         openAIKey = Keychain.get("openai")
 
         voiceId = d.string(forKey: "voiceId") ?? ""
-        voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.52
-        voicePitch = d.object(forKey: "voicePitch") as? Double ?? 1.25
+        voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
+        voicePitch = d.object(forKey: "voicePitch") as? Double ?? 1.1
 
         eyeColor = EyeColor(rawValue: d.string(forKey: "eyeColor") ?? "") ?? .ciano
         speakReactions = d.object(forKey: "speakReactions") as? Bool ?? true
@@ -170,6 +176,12 @@ final class AppSettings: ObservableObject {
         handshakeMode = d.object(forKey: "handshakeMode") as? Int ?? 0
 
         memories = d.stringArray(forKey: "memories") ?? []
+
+        geminiVoiceOn = d.object(forKey: "geminiVoiceOn") as? Bool ?? true
+        geminiVoice = d.string(forKey: "geminiVoice") ?? "Puck"
+        ttsModel = d.string(forKey: "ttsModel") ?? "gemini-3.1-flash-tts-preview"
+        webSearch = d.object(forKey: "webSearch") as? Bool ?? true
+        homeShortcuts = d.stringArray(forKey: "homeShortcuts") ?? []
     }
 
     var currentKey: String {

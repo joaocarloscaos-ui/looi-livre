@@ -338,17 +338,51 @@ final class Listener: ObservableObject {
     }
 }
 
-/// Fala com a voz do iPhone (grátis).
-final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+/// Fala com a voz natural do Gemini (usa a sua chave) ou, se não der, com a voz do iPhone.
+final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
     @Published private(set) var isSpeaking = false
     var onFinish: (() -> Void)?
 
     var voiceId = ""
-    var rate: Float = 0.52
-    var pitch: Float = 1.25
+    var rate: Float = 0.5
+    var pitch: Float = 1.1
+    var useGemini = true
+    var geminiKey = ""
+    var geminiVoice = "Puck"
+    var ttsModel = "gemini-3.1-flash-tts-preview"
+    private(set) var lastEngine = ""
 
     private let synth = AVSpeechSynthesizer()
     private var current: AVSpeechUtterance?
+    private var player: AVAudioPlayer?
+    private var token = 0
+    private let http: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.timeoutIntervalForRequest = 10
+        c.timeoutIntervalForResource = 15
+        return URLSession(configuration: c)
+    }()
+
+    struct GeminiVoice: Identifiable {
+        let name: String
+        let label: String
+        var id: String { name }
+    }
+
+    static let geminiVoices: [GeminiVoice] = [
+        GeminiVoice(name: "Puck", label: "Puck (animado)"),
+        GeminiVoice(name: "Achird", label: "Achird (amigável)"),
+        GeminiVoice(name: "Aoede", label: "Aoede (leve)"),
+        GeminiVoice(name: "Leda", label: "Leda (jovem)"),
+        GeminiVoice(name: "Zephyr", label: "Zephyr (brilhante)"),
+        GeminiVoice(name: "Kore", label: "Kore (firme)"),
+        GeminiVoice(name: "Sulafat", label: "Sulafat (acolhedora)"),
+        GeminiVoice(name: "Laomedeia", label: "Laomedeia (alegre)"),
+        GeminiVoice(name: "Callirrhoe", label: "Callirrhoe (tranquila)"),
+        GeminiVoice(name: "Fenrir", label: "Fenrir (empolgado)"),
+        GeminiVoice(name: "Charon", label: "Charon (informativo)"),
+        GeminiVoice(name: "Umbriel", label: "Umbriel (descontraído)")
+    ]
 
     override init() {
         super.init()
@@ -365,8 +399,37 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
             }
     }
 
+    /// Volume da fala agora (0 a 1), para animar os olhos. -1 quando não dá para medir.
+    var level: CGFloat {
+        guard let p = player, p.isPlaying else { return -1 }
+        p.updateMeters()
+        let db = p.averagePower(forChannel: 0)
+        return CGFloat(max(0, min(1, (db + 45) / 40)))
+    }
+
     func speak(_ text: String) {
+        stop()
+        token += 1
+        let my = token
+        isSpeaking = true
+        let key = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard useGemini, !key.isEmpty else {
+            speakLocal(text)
+            return
+        }
+        fetchGemini(text: text, key: key) { [weak self] pcm, sampleRate in
+            guard let self = self, self.token == my else { return }
+            if let pcm = pcm, self.play(pcm: pcm, rate: sampleRate) {
+                self.lastEngine = "Gemini"
+                return
+            }
+            self.speakLocal(text)
+        }
+    }
+
+    private func speakLocal(_ text: String) {
         try? AudioSessionHelper.activate()
+        lastEngine = "iPhone"
         let u = AVSpeechUtterance(string: text)
         var voice: AVSpeechSynthesisVoice?
         if !voiceId.isEmpty { voice = AVSpeechSynthesisVoice(identifier: voiceId) }
@@ -378,14 +441,101 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         u.preUtteranceDelay = 0.05
         current = u
         isSpeaking = true
-        if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
         synth.speak(u)
     }
 
+    private func fetchGemini(text: String, key: String, done: @escaping (Data?, Int) -> Void) {
+        let model = ttsModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-3.1-flash-tts-preview" : ttsModel
+        let m = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(m):generateContent") else {
+            done(nil, 24000)
+            return
+        }
+        let prompt = "Fale em português do Brasil, com voz alegre, amigável e bem clara, num ritmo tranquilo: \(text)"
+        let speech: [String: Any] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": geminiVoice]]]
+        let config: [String: Any] = ["responseModalities": ["AUDIO"], "speechConfig": speech]
+        let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]], "generationConfig": config]
+        var r = URLRequest(url: url)
+        r.httpMethod = "POST"
+        r.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        http.dataTask(with: r) { data, response, _ in
+            var pcm: Data?
+            var rate = 24000
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200,
+               let d = data,
+               let json = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+               let cands = json["candidates"] as? [[String: Any]],
+               let content = cands.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                for p in parts {
+                    if let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any]),
+                       let b64 = inline["data"] as? String,
+                       let bytes = Data(base64Encoded: b64) {
+                        pcm = bytes
+                        let mime = (inline["mimeType"] as? String) ?? (inline["mime_type"] as? String) ?? ""
+                        if let range = mime.range(of: "rate=") {
+                            let digits = mime[range.upperBound...].prefix { $0.isNumber }
+                            rate = Int(digits) ?? 24000
+                        }
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async { done(pcm, rate) }
+        }.resume()
+    }
+
+    private func play(pcm: Data, rate: Int) -> Bool {
+        try? AudioSessionHelper.activate()
+        guard let p = try? AVAudioPlayer(data: Voice.wav(pcm, rate: rate)) else { return false }
+        p.delegate = self
+        p.isMeteringEnabled = true
+        p.prepareToPlay()
+        player = p
+        isSpeaking = true
+        return p.play()
+    }
+
+    static func wav(_ pcm: Data, rate: Int) -> Data {
+        var d = Data()
+        func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8))
+        u32(UInt32(36 + pcm.count))
+        d.append(contentsOf: Array("WAVE".utf8))
+        d.append(contentsOf: Array("fmt ".utf8))
+        u32(16)
+        u16(1)
+        u16(1)
+        u32(UInt32(rate))
+        u32(UInt32(rate * 2))
+        u16(2)
+        u16(16)
+        d.append(contentsOf: Array("data".utf8))
+        u32(UInt32(pcm.count))
+        d.append(pcm)
+        return d
+    }
+
     func stop() {
+        token += 1
         current = nil
         if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+        player?.stop()
+        player = nil
         isSpeaking = false
+    }
+
+    func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully flag: Bool) {
+        DispatchQueue.main.async {
+            guard p === self.player else { return }
+            self.player = nil
+            self.isSpeaking = false
+            self.onFinish?()
+        }
     }
 
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {

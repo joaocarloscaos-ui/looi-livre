@@ -41,6 +41,14 @@ enum LooiGesture: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Gestos que fazem a base andar ou girar (bloqueados no modo "Ficar").
+    var movesBase: Bool {
+        switch self {
+        case .nod, .lookUp, .lookDown, .rest, .center: return false
+        default: return true
+        }
+    }
+
     static func from(action: String) -> LooiGesture? {
         let a = action.lowercased()
             .folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))

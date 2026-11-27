@@ -7,10 +7,15 @@ struct ChatTurn {
 
 struct BrainReply {
     var speech: String
-    var emotion: String
-    var action: String
-    var light: String
-    var remember: String
+    var emotion: String = "neutro"
+    var action: String = "nenhuma"
+    var light: String = "manter"
+    var remember: String = ""
+    var timerSeconds: Int = 0
+    var reminderText: String = ""
+    var reminderWhen: String = ""
+    var home: String = ""
+    var game: String = ""
 }
 
 enum BrainError: LocalizedError {
@@ -55,7 +60,7 @@ final class Brain {
     }()
 
     func ask(provider: AIProvider, key: String, model: String, system: String,
-             history: [ChatTurn], user: String, image: Data?,
+             history: [ChatTurn], user: String, image: Data?, search: Bool = false,
              completion: @escaping (Result<BrainReply, Error>) -> Void) {
         let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !k.isEmpty else {
@@ -74,8 +79,8 @@ final class Brain {
             let minimal = openAIRequest(key: k, body: openAIBody(model: model, system: system, history: history, user: user, image: image, minimal: true))
             send(full, retry: minimal, parse: Brain.parseOpenAI, completion: done)
         case .gemini:
-            let full = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: false))
-            let minimal = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: true))
+            let full = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: false, search: search))
+            let minimal = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: true, search: false))
             send(full, retry: minimal, parse: Brain.parseGemini, completion: done)
         }
     }
@@ -126,7 +131,7 @@ final class Brain {
 
     // MARK: Google Gemini
 
-    private func geminiBody(system: String, history: [ChatTurn], user: String, image: Data?, minimal: Bool) -> [String: Any] {
+    private func geminiBody(system: String, history: [ChatTurn], user: String, image: Data?, minimal: Bool, search: Bool) -> [String: Any] {
         var contents: [[String: Any]] = history.map { turn in
             ["role": turn.fromUser ? "user" : "model", "parts": [["text": turn.text]]]
         }
@@ -146,6 +151,10 @@ final class Brain {
                 "maxOutputTokens": 1500
             ]
             body["generationConfig"] = config
+        }
+        if search {
+            let tool: [String: Any] = ["google_search": [String: Any]()]
+            body["tools"] = [tool]
         }
         return body
     }
@@ -212,14 +221,27 @@ final class Brain {
                 let emocao = (d["emocao"] as? String) ?? (d["emoção"] as? String) ?? "neutro"
                 let acao = (d["acao"] as? String) ?? (d["ação"] as? String) ?? "nenhuma"
                 let luz = (d["luz"] as? String) ?? "manter"
-                let lembrar = (d["lembrar"] as? String) ?? ""
+                let lembrar = (d["memoria"] as? String) ?? (d["memória"] as? String) ?? (d["lembrar"] as? String) ?? ""
                 if !fala.isEmpty {
-                    return BrainReply(speech: clean(fala), emotion: emocao.lowercased(), action: acao.lowercased(),
-                                      light: luz.lowercased(), remember: lembrar)
+                    var r = BrainReply(speech: clean(fala), emotion: emocao.lowercased(), action: acao.lowercased(),
+                                       light: luz.lowercased(), remember: lembrar)
+                    r.timerSeconds = number(d["timer_segundos"])
+                    r.reminderText = (d["lembrete_texto"] as? String) ?? ""
+                    r.reminderWhen = (d["lembrete_quando"] as? String) ?? ""
+                    r.home = (d["casa"] as? String) ?? ""
+                    r.game = ((d["jogo"] as? String) ?? "").lowercased()
+                    return r
                 }
             }
         }
-        return BrainReply(speech: clean(s), emotion: "neutro", action: "nenhuma", light: "manter", remember: "")
+        return BrainReply(speech: clean(s))
+    }
+
+    static func number(_ v: Any?) -> Int {
+        if let i = v as? Int { return i }
+        if let d = v as? Double { return Int(d) }
+        if let s = v as? String { return Int(s.trimmingCharacters(in: .whitespaces)) ?? 0 }
+        return 0
     }
 
     static func clean(_ s: String) -> String {

@@ -42,8 +42,10 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     LinkBadge(robot: bot.robot)
                     Spacer()
+                    TimerBadge(reminders: bot.reminders)
+                    Spacer()
                     Button { showControl = true } label: {
-                        Image(systemName: "gamecontroller.fill").padding(10)
+                        Image(systemName: "arrow.up.and.down.and.arrow.left.and.right").padding(10)
                     }
                     Button { showSettings = true } label: {
                         Image(systemName: "gearshape.fill").padding(10)
@@ -56,9 +58,21 @@ struct ContentView: View {
 
                 Spacer()
 
-                CaptionBar(listener: bot.listener)
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 10)
+                HStack(alignment: .bottom, spacing: 8) {
+                    QuickBar()
+                    CaptionBar(listener: bot.listener)
+                        .frame(maxWidth: .infinity)
+                    Color.clear.frame(width: 150, height: 1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+
+            if let game = bot.activeGame {
+                GameView(model: game,
+                         color: Color(red: settings.eyeColor.rgb.r, green: settings.eyeColor.rgb.g, blue: settings.eyeColor.rgb.b),
+                         onClose: { bot.endGame() })
+                    .transition(.opacity)
             }
         }
         .statusBarHidden(true)
@@ -160,6 +174,53 @@ struct CaptionBar: View {
                 return "Diga \"Hey \(n.isEmpty ? "Looi" : n)\" ou toque na tela"
             }
             return "Toque na tela para conversar"
+        }
+    }
+}
+
+/// Botões rápidos: Explorar, Ficar e Jogos.
+struct QuickBar: View {
+    @EnvironmentObject var bot: Companion
+
+    var body: some View {
+        HStack(spacing: 16) {
+            Button { bot.startExplore() } label: {
+                item("figure.walk", "Explorar", on: false)
+            }
+            Button { bot.toggleStay() } label: {
+                item(bot.stayMode ? "hand.raised.fill" : "hand.raised", "Ficar", on: bot.stayMode)
+            }
+            Menu {
+                Button("Pong") { bot.startGame(.pong) }
+                Button("Chuva de estrelas") { bot.startGame(.stars) }
+                Button("Quiz de perguntas") { bot.startQuiz() }
+            } label: {
+                item("gamecontroller", "Jogos", on: false)
+            }
+        }
+        .frame(width: 150, alignment: .leading)
+    }
+
+    private func item(_ icon: String, _ label: String, on: Bool) -> some View {
+        VStack(spacing: 2) {
+            Image(systemName: icon).font(.system(size: 19))
+            Text(label).font(.system(size: 10, weight: .medium, design: .rounded))
+        }
+        .foregroundColor(on ? Color.orange.opacity(0.9) : Color.white.opacity(0.35))
+    }
+}
+
+/// Contagem regressiva do próximo timer.
+struct TimerBadge: View {
+    @ObservedObject var reminders: Reminders
+
+    var body: some View {
+        if let t = reminders.nextTimer {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Label(Reminders.countdown(t.date.timeIntervalSince(context.date)), systemImage: "timer")
+                    .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundColor(.white.opacity(0.6))
+            }
         }
     }
 }

@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import UIKit
 
 /// Garante que só uma de duas respostas concorrentes seja usada (foto da câmera ou tempo esgotado).
 final class OnceFlag {
@@ -19,10 +20,13 @@ final class Companion: ObservableObject {
     let listener = Listener()
     let voice = Voice()
     let tracker = FaceTracker()
+    let reminders = Reminders()
     private let brain = Brain()
 
     @Published private(set) var mode: BotMode = .idle
     @Published private(set) var caption = ""
+    @Published private(set) var activeGame: GameModel?
+    @Published private(set) var stayMode = false
 
     private var history: [ChatTurn] = []
     private var conversation = false
@@ -35,6 +39,7 @@ final class Companion: ObservableObject {
     private var lastGreeting = Date.distantPast
     private var lastFollow = Date.distantPast
     private var lastReaction = Date.distantPast
+    private var lastGameLine = Date.distantPast
     private var nextIdleMove = Date().addingTimeInterval(40)
     private var idleTimer: Timer?
     private var bag = Set<AnyCancellable>()
@@ -62,6 +67,7 @@ final class Companion: ObservableObject {
         voice.onFinish = { [weak self] in self?.finishedSpeaking() }
         tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
         listener.onWake = { [weak self] in self?.wakeHeard() }
+        face.levelProvider = { [weak self] in self?.voice.level ?? -1 }
 
         applySettings()
         settings.objectWillChange
@@ -103,6 +109,10 @@ final class Companion: ObservableObject {
         voice.voiceId = settings.voiceId
         voice.rate = Float(settings.voiceRate)
         voice.pitch = Float(settings.voicePitch)
+        voice.useGemini = settings.geminiVoiceOn
+        voice.geminiKey = settings.geminiKey
+        voice.geminiVoice = settings.geminiVoice
+        voice.ttsModel = settings.ttsModel
         let name = settings.robotName.trimmingCharacters(in: .whitespaces)
         listener.wakeNames = WakeWord.names(for: name)
         listener.contextual = ["Hey Looi", "Ei Looi", "Ok Looi", "Looi"] + (name.isEmpty ? [] : ["Hey \(name)", "Ok \(name)", name])
@@ -163,6 +173,7 @@ final class Companion: ObservableObject {
 
     private func wakeHeard() {
         lastActivity = Date()
+        if activeGame != nil { activeGame = nil }
         if mode == .sleeping && robot.isReady { robot.play(.center) }
         conversation = true
         stickyCaption = false
@@ -254,8 +265,9 @@ final class Companion: ObservableObject {
     }
 
     private func askBrain(_ text: String, image: Data?) {
+        let search = settings.webSearch && settings.provider == .gemini
         brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
-                  system: systemPrompt(), history: history, user: text, image: image) { [weak self] result in
+                  system: systemPrompt(), history: history, user: text, image: image, search: search) { [weak self] result in
             guard let self = self, self.mode == .thinking else { return }
             switch result {
             case .success(let reply):
@@ -282,7 +294,24 @@ final class Companion: ObservableObject {
     private func respond(_ r: BrainReply) {
         let emotion = Emotion.from(portuguese: r.emotion)
         if settings.allowMovement, let g = LooiGesture.from(action: r.action) {
-            robot.play(g)
+            if g == .explore { stayMode = false }
+            if !stayMode || !g.movesBase { robot.play(g) }
+        }
+        if r.timerSeconds > 0 {
+            reminders.add(text: "O timer de \(Reminders.durationText(r.timerSeconds)) acabou!",
+                          date: Date().addingTimeInterval(TimeInterval(r.timerSeconds)), isTimer: true)
+        }
+        if !r.reminderText.isEmpty, let when = Reminders.parseDate(r.reminderWhen), when > Date() {
+            reminders.add(text: r.reminderText, date: when, isTimer: false)
+        }
+        if let home = HomeShortcuts.match(r.home, in: settings.homeShortcuts) ?? settings.homeShortcuts.first(where: { $0 == r.home }) {
+            afterSpeech = { [weak self] in self?.runHome(home) }
+        }
+        let gameKind: GameKind? = r.game.contains("pong") ? .pong : (r.game.contains("estrela") ? .stars : nil)
+        if let kind = gameKind {
+            afterSpeech = { [weak self] in self?.startGame(kind) }
+        } else if r.game == "quiz" {
+            conversation = true
         }
         let light = r.light.folding(options: .diacriticInsensitive, locale: nil)
         if light.hasPrefix("lig") || light.hasPrefix("acend") {
@@ -330,6 +359,43 @@ final class Companion: ObservableObject {
         let s = t.lowercased()
             .folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
             .trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        if let home = HomeShortcuts.match(t, in: settings.homeShortcuts) {
+            afterSpeech = { [weak self] in self?.runHome(home) }
+            say("Pode deixar!", emotion: .happy, listenAfter: false)
+            return true
+        }
+        if s.contains("fica parado") || s.contains("fique parado") || s.hasPrefix("fica ai") || s.hasPrefix("fique ai")
+            || s.contains("fica quieto") || s == "fica" || s == "fique" || s.contains("modo ficar") {
+            setStay(true)
+            say("Tá bom, vou ficar aqui paradinho.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
+        if s.contains("pode andar") || s.contains("pode se mexer") || s.contains("pode sair") || s.contains("ta livre") {
+            setStay(false)
+            say("Oba, liberdade!", emotion: .happy, listenAfter: conversation)
+            return true
+        }
+        if s.contains("pong") {
+            conversation = false
+            afterSpeech = { [weak self] in self?.startGame(.pong) }
+            say("Vamos jogar Pong! Mexa a cabeça para os lados.", emotion: .happy, listenAfter: false)
+            return true
+        }
+        if s.contains("estrela") && (s.contains("jog") || s.contains("chuva")) {
+            conversation = false
+            afterSpeech = { [weak self] in self?.startGame(.stars) }
+            say("Chuva de estrelas! Mexa a cabeça para pegar as estrelas.", emotion: .happy, listenAfter: false)
+            return true
+        }
+        if s.contains("quiz") || s.contains("perguntas e respostas") {
+            startQuiz()
+            return true
+        }
+        if (s.contains("cancela") || s.contains("apaga")) && (s.contains("lembrete") || s.contains("timer") || s.contains("alarme")) {
+            reminders.removeAll()
+            say("Pronto, cancelei os lembretes e timers.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
         if ["para", "pare", "parar", "para tudo", "pare tudo", "chega"].contains(s) {
             robot.stop()
             say("Parei.", emotion: .neutral, listenAfter: conversation)
@@ -356,6 +422,7 @@ final class Companion: ObservableObject {
         }
         if s.contains("explor") || s.contains("passear") || s.contains("passeia") {
             guard robot.isReady else { sayBodyOffline(); return true }
+            stayMode = false
             robot.explore()
             conversation = false
             say("Oba! Vou explorar a mesa.", emotion: .happy, listenAfter: false)
@@ -403,7 +470,8 @@ final class Companion: ObservableObject {
 
     private func idleTick() {
         let now = Date()
-        guard mode == .idle else { return }
+        checkReminders()
+        guard mode == .idle, activeGame == nil else { return }
         if settings.sleepMinutes > 0 && now.timeIntervalSince(lastActivity) > settings.sleepMinutes * 60 {
             goToSleep()
             return
@@ -414,7 +482,7 @@ final class Companion: ObservableObject {
             if roll < 5 {
                 face.show([Emotion.curious, .happy, .thinking, .surprised].randomElement() ?? .happy, for: 2.2)
             }
-            if settings.allowMovement && settings.idleMoves && robot.isReady && roll >= 3 {
+            if settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady && roll >= 3 {
                 robot.play([LooiGesture.lookAround, .lookUp, .wiggle, .nod, .lookDown].randomElement() ?? .lookAround)
             }
         }
@@ -433,6 +501,10 @@ final class Companion: ObservableObject {
         lastFaceSeen = now
         faceVisible = true
         face.look(p)
+        if let g = activeGame {
+            g.setFace(settings.mirrorGaze ? -p.x : p.x)
+            return
+        }
 
         if returning {
             if mode == .sleeping { wake() }
@@ -446,7 +518,7 @@ final class Companion: ObservableObject {
             }
         }
 
-        if settings.followFace && settings.allowMovement && robot.isReady && mode != .sleeping
+        if settings.followFace && settings.allowMovement && !stayMode && !robot.isExploring && robot.isReady && mode != .sleeping
             && now.timeIntervalSince(lastFollow) > 0.7 {
             let x = settings.mirrorGaze ? -p.x : p.x
             if abs(x) > 0.35 {
@@ -505,6 +577,136 @@ final class Companion: ObservableObject {
         say(line, emotion: face.currentEmotion, listenAfter: false)
     }
 
+    // MARK: Botões e modos
+
+    func setStay(_ on: Bool) {
+        stayMode = on
+        if on {
+            robot.stop()
+            robot.play(.center)
+        }
+    }
+
+    func toggleStay() {
+        lastActivity = Date()
+        setStay(!stayMode)
+        if mode == .idle {
+            say(stayMode ? "Tá bom, vou ficar paradinho." : "Oba, posso me mexer de novo!",
+                emotion: stayMode ? .neutral : .happy, listenAfter: false)
+        }
+    }
+
+    func startExplore() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        guard robot.isReady else {
+            sayBodyOffline()
+            return
+        }
+        stayMode = false
+        robot.explore()
+        if mode == .idle { say("Oba! Vou explorar a mesa.", emotion: .happy, listenAfter: false) }
+    }
+
+    // MARK: Jogos
+
+    func startGame(_ kind: GameKind) {
+        lastActivity = Date()
+        listener.stop()
+        voice.stop()
+        robot.stop()
+        conversation = false
+        setMode(.idle)
+        let g = GameModel(kind: kind)
+        g.onEvent = { [weak self] e in self?.gameEvent(e) }
+        activeGame = g
+        if !trackerOn {
+            caption = "Ligue \"Olhos seguem meu rosto\" nos Ajustes para jogar com a cabeça. Ou arraste o dedo."
+        }
+    }
+
+    func endGame() {
+        activeGame = nil
+        lastActivity = Date()
+        caption = ""
+        setMode(.idle)
+    }
+
+    private func gameEvent(_ e: GameEvent) {
+        guard activeGame != nil else { return }
+        let now = Date()
+        switch e {
+        case .playerPoint:
+            if robot.isReady { robot.play(.lookDown) }
+            gameLine(["Boa!", "Ponto seu!", "Essa foi rápida!"], now: now)
+        case .robotPoint:
+            if robot.isReady { robot.play(.nod) }
+            gameLine(["Ponto meu!", "Hehe, peguei!", "Essa é minha!"], now: now)
+        case .caught:
+            break
+        case .hit:
+            gameLine(["Ai, um raio!", "Cuidado!"], now: now)
+        case .over(let won, let score, let robotScore):
+            let text: String
+            if activeGame?.kind == .pong {
+                text = won ? "Você ganhou de \(score) a \(robotScore)! Parabéns!" : "Ganhei de \(robotScore) a \(score)! Quer revanche?"
+            } else {
+                text = "Fim de jogo! Você pegou \(score) estrelas!"
+            }
+            if robot.isReady && settings.allowMovement && !stayMode { robot.play(won ? .dance : .wiggle) }
+            say(text, emotion: won ? .happy : .laugh, listenAfter: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self = self, self.activeGame?.finished == true else { return }
+                self.endGame()
+            }
+        }
+    }
+
+    private func gameLine(_ lines: [String], now: Date) {
+        guard now.timeIntervalSince(lastGameLine) > 3, !voice.isSpeaking, let l = lines.randomElement() else { return }
+        lastGameLine = now
+        say(l, emotion: .happy, listenAfter: false)
+    }
+
+    func startQuiz() {
+        lastActivity = Date()
+        if activeGame != nil { activeGame = nil }
+        guard hasKey else {
+            startListening()
+            return
+        }
+        conversation = true
+        let prompt = "Vamos jogar um quiz de perguntas e respostas! Faça uma pergunta de cada vez, de curiosidades e conhecimentos gerais, com três alternativas: A, B e C. Espere minha resposta, diga se acertei, conte os pontos e faça a próxima. Depois de 5 perguntas, diga o placar final."
+        lastUserText = prompt
+        caption = "Quiz!"
+        setMode(.thinking)
+        askBrain(prompt, image: nil)
+    }
+
+    // MARK: Lembretes e timers
+
+    private func checkReminders() {
+        guard mode == .idle || mode == .listening || mode == .sleeping else { return }
+        guard let r = reminders.popDue() else { return }
+        if activeGame != nil { activeGame = nil }
+        if mode == .sleeping { wake() }
+        listener.stop()
+        conversation = false
+        if robot.isReady && settings.allowMovement && !stayMode { robot.play(.excited) }
+        face.show(.surprised, for: 1)
+        let text = r.isTimer ? r.text : "Lembrete: \(r.text)"
+        say(text, emotion: .surprised, listenAfter: false)
+    }
+
+    // MARK: Casa inteligente
+
+    private func runHome(_ name: String) {
+        guard let url = HomeShortcuts.url(for: name) else { return }
+        Task { @MainActor in
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+
     // MARK: Prompt da IA
 
     private func systemPrompt() -> String {
@@ -516,6 +718,12 @@ final class Companion: ObservableObject {
         var status = robot.isReady ? "corpo conectado" : "corpo desconectado (só o rosto funciona)"
         if let b = robot.battery { status += ", bateria do corpo \(b)%" }
         let memories = settings.memories.suffix(25).map { "- \($0)" }.joined(separator: "\n")
+        let homeList = settings.homeShortcuts.isEmpty
+            ? "(nenhum cadastrado; se pedirem, explique que é preciso cadastrar os atalhos em Ajustes > Casa inteligente)"
+            : settings.homeShortcuts.map { "\"\($0)\"" }.joined(separator: ", ")
+        let searchLine = (settings.webSearch && settings.provider == .gemini)
+            ? "Você pode pesquisar no Google para responder sobre clima, notícias, resultados, preços e fatos atuais."
+            : "Você não tem acesso à internet; se não souber algo atual, diga isso com bom humor."
 
         var p = """
         Você é \(name), um robô de mesa LOOI. Seu corpo é uma base com esteiras que anda, gira e inclina a cabeça; seu rosto são dois olhos animados na tela de um iPhone.
@@ -528,14 +736,21 @@ final class Companion: ObservableObject {
 
         REGRAS:
         - Fale sempre em português do Brasil, de forma natural e curta (1 a 3 frases), como numa conversa falada. Sem emojis, sem markdown, sem listas.
-        - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "lembrar": "..."}
+        - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "memoria": "", "timer_segundos": 0, "lembrete_texto": "", "lembrete_quando": "", "casa": "", "jogo": ""}
         - emocao: neutro, feliz, rindo, triste, bravo, surpreso, assustado, sonolento, pensativo, apaixonado, curioso, confuso ou irritado.
         - acao: nenhuma, explorar (andar sozinho pela mesa por uns 45 segundos), sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
         - luz: ligar, desligar ou manter (o farol/lanterna da frente do corpo).
         - Se o corpo estiver desconectado, você não consegue se mexer nem acender o farol: diga isso e peça para a pessoa abrir o controle e tocar em Conectar.
-        - lembrar: um fato curto e importante sobre a pessoa para guardar na memória (ex.: aniversário, gosto, plano), ou "" se não houver nada novo.
+        - memoria: um fato curto e importante sobre a pessoa para guardar na memória (ex.: aniversário, gosto, plano), ou "" se não houver nada novo.
+        - timer_segundos: se a pessoa pedir um timer ou cronômetro, a duração em segundos; senão 0.
+        - lembrete_texto e lembrete_quando: se a pessoa pedir para ser lembrada de algo, o texto curto do lembrete e a data e hora no formato AAAA-MM-DDTHH:MM:SS (horário local); senão "". Se ela não disser o horário, pergunte.
+        - casa: para controlar a casa inteligente, o nome EXATO de um destes atalhos: \(homeList). Senão "".
+        - jogo: "pong", "estrelas" ou "quiz" se a pessoa pedir para jogar; senão "".
         - Se vier uma imagem, ela é o que a sua câmera frontal está vendo agora.
-        - Você não tem acesso à internet nem a outros aplicativos; se não souber algo atual, diga isso com bom humor.
+        - \(searchLine)
+        - Lembretes e timers ativos: \(reminders.summary).
+        - \(stayMode ? "Você está no modo FICAR: não ande nem gire, só mexa a cabeça." : "Você pode andar e girar quando fizer sentido.")
+        - Você é um assistente de verdade: ajuda com lembretes, timers, dúvidas, ideias, jogos e a casa inteligente.
         """
         if !settings.allowMovement { p += "\n- O movimento está desligado: use sempre acao \"nenhuma\"." }
         return p
