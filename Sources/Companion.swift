@@ -110,8 +110,9 @@ final class Companion: ObservableObject {
             wakeOn = settings.wakeWord
             if wakeOn {
                 ensurePermissions { [weak self] _ in self?.resumeWake() }
-            } else if listener.isWaiting {
-                listener.stop()
+            } else {
+                if listener.isWaiting { listener.stop() }
+                listener.status = "Desligado nos ajustes"
             }
         }
         if settings.faceTracking != trackerOn {
@@ -145,6 +146,9 @@ final class Companion: ObservableObject {
         }
         Listener.requestPermissions { [weak self] ok in
             self?.permissionsOK = ok
+            if !ok {
+                self?.listener.status = "Sem permissão de microfone ou reconhecimento de voz. Libere em Ajustes do iPhone > Looi Livre."
+            }
             done(ok)
         }
     }

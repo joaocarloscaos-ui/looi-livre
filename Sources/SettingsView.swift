@@ -98,6 +98,7 @@ struct SettingsView: View {
         Section {
             Toggle("Ativar quando eu disser \"Ok \(wakeName)\"", isOn: $s.wakeWord)
             if s.wakeWord {
+                WakeDiagnostics(listener: bot.listener)
                 Text(bot.listener.worksOffline
                      ? "Seu iPhone reconhece português sem internet: o que ele ouve fica no aparelho até você dizer \"Ok \(wakeName)\"."
                      : "Seu iPhone usa o reconhecimento de voz da Apple pela internet enquanto espera a frase.")
@@ -225,5 +226,26 @@ struct SettingsView: View {
             Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo.")
         }
         .font(.footnote)
+    }
+}
+
+/// Mostra ao vivo o que o iPhone está entendendo enquanto espera o "Ok Looi".
+struct WakeDiagnostics: View {
+    @ObservedObject var listener: Listener
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(listener.isWaiting ? Color.green : (listener.isListening ? Color.blue : Color.orange))
+                    .frame(width: 8, height: 8)
+                Text(listener.status).font(.footnote)
+            }
+            Text("Ouvindo agora: \(listener.heard.isEmpty ? "…" : listener.heard)")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .lineLimit(3)
+        }
+        .padding(.vertical, 2)
     }
 }

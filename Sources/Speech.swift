@@ -14,9 +14,14 @@ enum AudioSessionHelper {
 }
 
 /// Detecta a frase de ativação ("Ok Looi") num texto transcrito.
+/// Aceita vários jeitos de o iPhone escrever "Looi": Lui, Luí, Lói, Louie, Lu, Lo...
 enum WakeWord {
-    static let prefixes = ["ok", "okay", "okey", "oquei", "oque", "o k", "ei", "hey", "oi", "ola", "e ai"]
-    static let looiVariants = ["looi", "lui", "luy", "loui", "louie", "louis", "luis", "luiz", "lue", "lu i", "loo i", "lo i", "lu e"]
+    static let prefixes = ["ok", "okay", "okey", "okei", "oke", "okai", "oquei", "oque", "o k", "ei", "hey", "oi", "ola", "e ai"]
+    static let mergedPrefixes = ["okay", "okey", "okei", "oquei", "ok"]
+    static let looiVariants = ["looi", "lui", "luy", "loui", "louie", "louis", "luis", "luiz", "lue", "loi", "loy",
+                               "lu i", "loo i", "lo i", "lu e", "lo e", "lo y"]
+    /// Aceitos sozinhos quando são a primeira palavra ouvida (o iPhone às vezes "come" o "Ok").
+    static let aloneAtStart = ["looi", "lui", "loui", "louie", "loi"]
 
     static func normalize(_ s: String) -> String {
         let folded = s.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
@@ -29,6 +34,14 @@ enum WakeWord {
         let custom = normalize(robotName)
         if !custom.isEmpty && !list.contains(custom) { list.append(custom) }
         return list
+    }
+
+    /// "l" + "o"/"u" + até 3 vogais: lu, lo, lui, loi, loo, looi, lue, louie, luy...
+    static func isLooiLike(_ t: String) -> Bool {
+        guard t.count >= 2, t.count <= 5, t.first == "l", !["lua", "luau", "loa"].contains(t) else { return false }
+        let rest = t.dropFirst()
+        guard let f = rest.first, f == "o" || f == "u" else { return false }
+        return rest.allSatisfy { "aeiouwy".contains($0) }
     }
 
     /// Se o texto tiver "Ok <nome>", devolve o que veio depois (pode ser vazio). Se não tiver, devolve nil.
@@ -44,17 +57,32 @@ enum WakeWord {
         let nameSeqs = names.map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
 
         var lastWord: Int?
+        if let first = tokens.first, aloneAtStart.contains(first.text) {
+            lastWord = first.word
+        }
         var i = 0
         while i < tokens.count {
+            // "Ok" + nome
             for p in prefixSeqs where matches(tokens, at: i, p) {
                 let j = i + p.count
                 for n in nameSeqs where matches(tokens, at: j, n) {
                     lastWord = tokens[j + n.count - 1].word
                 }
+                if j < tokens.count && isLooiLike(tokens[j].text) {
+                    lastWord = max(lastWord ?? -1, tokens[j].word)
+                }
+            }
+            // "Okluí" tudo junto
+            let t = tokens[i].text
+            for mp in mergedPrefixes where t.hasPrefix(mp) && t.count > mp.count {
+                let tail = String(t.dropFirst(mp.count))
+                if isLooiLike(tail) || names.contains(tail) {
+                    lastWord = max(lastWord ?? -1, tokens[i].word)
+                }
             }
             i += 1
         }
-        guard let w = lastWord else { return nil }
+        guard let w = lastWord, w >= 0 else { return nil }
         let rest = words.suffix(from: w + 1).joined(separator: " ")
         return rest.trimmingCharacters(in: CharacterSet(charactersIn: ",.!?;:-").union(.whitespaces))
     }
@@ -72,6 +100,9 @@ final class Listener: ObservableObject {
     @Published private(set) var isListening = false
     @Published private(set) var isWaiting = false
     @Published private(set) var partial = ""
+    /// Diagnóstico: o que o iPhone está entendendo enquanto espera o "Ok Looi".
+    @Published private(set) var heard = ""
+    @Published var status = "Desligado"
 
     var onFinal: ((String) -> Void)?
     var onNothing: (() -> Void)?
@@ -124,6 +155,7 @@ final class Listener: ObservableObject {
     private func begin(_ p: Purpose, noSpeechTimeout: TimeInterval) {
         stop()
         guard let recognizer = recognizer, recognizer.isAvailable else {
+            status = "Reconhecimento de voz indisponível agora (confira a internet e a Siri/Ditado)."
             if p == .command {
                 onError?("O reconhecimento de voz não está disponível agora. Confira a internet.")
             } else {
@@ -162,6 +194,9 @@ final class Listener: ObservableObject {
             partial = ""
             isListening = p == .command
             isWaiting = p == .wake
+            status = p == .wake
+                ? (recognizer.supportsOnDeviceRecognition ? "Esperando a frase (reconhecimento no iPhone)" : "Esperando a frase (reconhecimento pela internet)")
+                : "Ouvindo um pedido"
 
             task = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 DispatchQueue.main.async {
@@ -196,6 +231,7 @@ final class Listener: ObservableObject {
             switch purpose {
             case .wake:
                 wakeErrors = 0
+                heard = String(full.suffix(80))
                 if let rest = WakeWord.remainder(in: full, names: wakeNames) {
                     // Ouviu "Ok Looi": passa a ouvir o pedido na mesma gravação.
                     purpose = .command
@@ -205,6 +241,7 @@ final class Listener: ObservableObject {
                     isListening = true
                     text = rest
                     partial = rest
+                    status = "Ouvi a frase de ativação!"
                     onWake?()
                     if rest.isEmpty { armNoSpeech(7) } else { armSilence() }
                 } else if r.isFinal || full.count > 250 {
@@ -227,6 +264,7 @@ final class Listener: ObservableObject {
             switch purpose {
             case .wake:
                 wakeErrors += 1
+                if let e = error { status = "Erro no reconhecimento: \(e.localizedDescription)" }
                 scheduleWakeRetry(after: wakeErrors > 3 ? 5 : 0.5)
             case .command:
                 if text.isEmpty {
@@ -292,7 +330,10 @@ final class Listener: ObservableObject {
         request = nil
         task = nil
         if isListening { isListening = false }
-        if isWaiting { isWaiting = false }
+        if isWaiting {
+            isWaiting = false
+            if status.hasPrefix("Esperando") { status = "Pausado (falando, pensando ou ouvindo)" }
+        }
     }
 }
 
