@@ -49,6 +49,22 @@ enum WakeWord {
 
     /// Se o texto tiver "Ok <nome>", devolve o que veio depois (pode ser vazio). Se não tiver, devolve nil.
     static func remainder(in transcript: String, names: [String]) -> String? {
+        guard let w = wakeIndex(in: transcript, names: names) else { return nil }
+        let words = transcript.split(separator: " ").map(String.init)
+        let rest = words.suffix(from: min(words.count, w + 1)).joined(separator: " ")
+        return rest.trimmingCharacters(in: CharacterSet(charactersIn: ",.!?;:-").union(.whitespaces))
+    }
+
+    /// Palavras depois das primeiras `count` palavras (quando o iPhone "corrige" o nome no meio do caminho).
+    static func after(_ transcript: String, words count: Int) -> String {
+        let words = transcript.split(separator: " ").map(String.init)
+        guard count < words.count else { return "" }
+        return words.suffix(from: max(0, count)).joined(separator: " ")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ",.!?;:-").union(.whitespaces))
+    }
+
+    /// Índice (em palavras) do fim da frase de ativação mais recente.
+    static func wakeIndex(in transcript: String, names: [String]) -> Int? {
         let words = transcript.split(separator: " ").map(String.init)
         var tokens: [(text: String, word: Int)] = []
         for (i, w) in words.enumerated() {
@@ -89,8 +105,7 @@ enum WakeWord {
             i += 1
         }
         guard let w = lastWord, w >= 0 else { return nil }
-        let rest = words.suffix(from: w + 1).joined(separator: " ")
-        return rest.trimmingCharacters(in: CharacterSet(charactersIn: ",.!?;:-").union(.whitespaces))
+        return w
     }
 
     private static func matches(_ tokens: [(text: String, word: Int)], at i: Int, _ seq: [String]) -> Bool {
@@ -155,6 +170,9 @@ final class Listener: ObservableObject {
     private var text = ""
     private var tapInstalled = false
     private var wakeErrors = 0
+    private var wakeWordCount = 0
+    /// Últimos segundos de áudio (16 kHz), para a conversa ao vivo ouvir o pedido desde o "Hey Looi".
+    let preroll = PrerollBuffer()
 
     /// Pede o reconhecimento de voz e o microfone. done(reconhecimento liberado, microfone liberado).
     static func requestPermissions(_ done: @escaping (Bool, Bool) -> Void) {
@@ -224,9 +242,11 @@ final class Listener: ObservableObject {
                 return
             }
             let tap = audioTap
+            let pre = preroll
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, when in
                 req.append(buffer)
                 tap?(buffer, when)
+                pre.add(buffer)
             }
             tapInstalled = true
             engine.prepare()
@@ -284,20 +304,26 @@ final class Listener: ObservableObject {
                     // Ouviu "Ok Looi": passa a ouvir o pedido na mesma gravação.
                     purpose = .command
                     fromWake = true
+                    wakeWordCount = (WakeWord.wakeIndex(in: full, names: wakeNames) ?? -1) + 1
                     recycleTimer?.invalidate()
                     isWaiting = false
                     isListening = true
                     text = rest
                     partial = rest
                     status = "Ouvi a frase de ativação!"
+                    let before = session
                     onWake?()
+                    // A conversa ao vivo pode ter assumido o microfone.
+                    guard session == before else { return }
                     if rest.isEmpty { armNoSpeech(7) } else { armSilence() }
                 } else if r.isFinal || full.count > 250 {
                     startWake()
                 }
             case .command:
                 var t = full
-                if fromWake { t = WakeWord.remainder(in: full, names: wakeNames) ?? text }
+                if fromWake {
+                    t = WakeWord.remainder(in: full, names: wakeNames) ?? WakeWord.after(full, words: wakeWordCount)
+                }
                 if t != text {
                     text = t
                     partial = t
@@ -423,7 +449,7 @@ final class Listener: ObservableObject {
     private func armSilence() {
         silenceTimer?.invalidate()
         let my = session
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.3, repeats: false) { [weak self] _ in
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
             guard let self = self, self.session == my, !self.text.isEmpty else { return }
             self.finish()
         }
@@ -806,5 +832,44 @@ final class RecordState {
             return .silence
         }
         return nil
+    }
+}
+
+/// Guarda os últimos segundos do microfone em 16 kHz / 16 bits (seguro entre filas).
+final class PrerollBuffer {
+    private let lock = NSLock()
+    private var data = Data()
+    private let capacity = 16000 * 2 * 4
+
+    func add(_ buffer: AVAudioPCMBuffer) {
+        guard let ch = buffer.floatChannelData?[0] else { return }
+        let n = Int(buffer.frameLength)
+        let rate = buffer.format.sampleRate
+        guard n > 0, rate > 0 else { return }
+        let step = max(1, Int((rate / 16000).rounded()))
+        var out = Data(capacity: n / step * 2 + 2)
+        var i = 0
+        while i + step <= n {
+            var acc: Float = 0
+            for k in 0..<step { acc += ch[i + k] }
+            var v = Int16(max(-1, min(1, acc / Float(step))) * 32767).littleEndian
+            withUnsafeBytes(of: &v) { out.append(contentsOf: $0) }
+            i += step
+        }
+        lock.lock()
+        data.append(out)
+        if data.count > capacity { data.removeFirst(data.count - capacity) }
+        lock.unlock()
+    }
+
+    /// Entrega os últimos `seconds` segundos e limpa.
+    func take(seconds: Double) -> Data {
+        lock.lock()
+        defer {
+            data.removeAll()
+            lock.unlock()
+        }
+        let bytes = min(data.count, Int(seconds * 16000) * 2)
+        return Data(data.suffix(bytes))
     }
 }

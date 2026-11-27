@@ -15,6 +15,7 @@ struct ControlView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     statusCard
+                    mapCard
                     joystick
                     headCard
                     gestures
@@ -48,6 +49,36 @@ struct ControlView: View {
             if !robot.isExploring { robot.stop() }
             robot.debugEnabled = false
         }
+    }
+
+    private var mapCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Mapa da mesa").font(.subheadline.bold())
+            TableMapView(map: robot.map)
+                .frame(height: 220)
+            Text(robot.map.status.isEmpty ? "Vermelho = beirada, laranja = obstáculo, azul = onde ele já andou." : robot.map.status)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+            HStack {
+                Button(robot.isMapping ? "Mapeando…" : "Mapear a mesa") { robot.mapTable() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!robot.isReady || robot.isMapping)
+                Button("Ir para o centro") { robot.goToCenter() }
+                    .buttonStyle(.bordered)
+                    .disabled(!robot.isReady)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Stepper("Velocidade real: \(Int(settings.cmPerSec)) cm/s", value: $settings.cmPerSec, in: 2...30, step: 1)
+                Button("Calibrar: andar 2 segundos") { robot.move(speed: 30, turn: 0, for: 2) }
+                    .buttonStyle(.bordered)
+                    .disabled(!robot.isReady)
+                Text("Para medir com precisão: toque em calibrar, meça com uma régua quantos cm ele andou, divida por 2 e coloque acima.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .padding()
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.gray.opacity(0.15)))
     }
 
     private var statusCard: some View {

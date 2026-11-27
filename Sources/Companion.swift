@@ -45,6 +45,15 @@ final class Companion: ObservableObject {
     private let brain = Brain()
     private var lastOKSign = Date.distantPast
     private var warnedDictation = false
+    // Conversa ao vivo
+    private var live: LiveSession?
+    private var liveIdleWork: DispatchWorkItem?
+    private var liveAfter: [() -> Void] = []
+    private var liveFailed = false
+    private var liveUser = ""
+    private var liveModelText = ""
+    @Published private(set) var liveActive = false
+    @Published private(set) var liveStatus = ""
     private var homeSyncWork: DispatchWorkItem?
 
     @Published private(set) var mode: BotMode = .idle
@@ -141,7 +150,11 @@ final class Companion: ObservableObject {
         listener.onWake = { [weak self] in self?.wakeHeard() }
         listener.onAudio = { [weak self] wav in self?.transcribeAndHear(wav) }
         listener.onDictationOff = { [weak self] in self?.dictationWarning() }
-        face.levelProvider = { [weak self] in self?.voice.level ?? -1 }
+        face.levelProvider = { [weak self] in
+            guard let self = self else { return -1 }
+            if let l = self.live, l.playing { return l.level }
+            return self.voice.level
+        }
         tracker.onScene = { [weak self] labels in self?.sceneUpdate(labels) }
         tracker.onHand = { [weak self] h in self?.handUpdate(h) }
         tracker.onSmile = { [weak self] smiling in self?.smileUpdate(smiling) }
@@ -184,6 +197,7 @@ final class Companion: ObservableObject {
         } else {
             appActive = false
             stopAlarm(byUser: false, quiet: true)
+            endLive()
             listener.stop()
             voice.stop()
             robot.stop()
@@ -197,6 +211,7 @@ final class Companion: ObservableObject {
         face.color = settings.eyeColor.rgb
         face.mirror = settings.mirrorGaze
         robot.maxSpeed = Int(settings.maxSpeed)
+        robot.cmPerSecAt30 = settings.cmPerSec
         robot.headCenter = Int(settings.headCenter)
         robot.handshakeMode = settings.handshakeMode
         voice.voiceId = settings.voiceId
@@ -296,6 +311,12 @@ final class Companion: ObservableObject {
         caption = ""
         face.show(.surprised, for: 0.35)
         setMode(.listening)
+        if liveAvailable {
+            // Pega o áudio desde o "Hey Looi" e passa para a conversa ao vivo.
+            let pre = listener.preroll.take(seconds: 2.5)
+            listener.stop()
+            startLive(preroll: pre)
+        }
     }
 
     // MARK: Interação
@@ -305,6 +326,16 @@ final class Companion: ObservableObject {
         lastActivity = Date()
         if alarmRinging {
             stopAlarm(byUser: true)
+            return
+        }
+        if let l = live {
+            // Na conversa ao vivo: tocar interrompe a fala; tocar de novo encerra.
+            if l.playing {
+                l.interruptPlayback()
+                setMode(.listening)
+            } else {
+                endLive()
+            }
             return
         }
         switch mode {
@@ -324,7 +355,11 @@ final class Companion: ObservableObject {
             break
         case .idle:
             conversation = true
-            startListening()
+            if liveAvailable {
+                startLive(preroll: nil)
+            } else {
+                startListening()
+            }
         }
     }
 
@@ -357,6 +392,7 @@ final class Companion: ObservableObject {
     }
 
     private func nothingHeard() {
+        guard live == nil else { return }
         conversation = false
         caption = ""
         if mode == .listening { setMode(.idle) }
@@ -485,7 +521,12 @@ final class Companion: ObservableObject {
         if let when = Reminders.parseDate(r.alarmWhen), when > Date() {
             reminders.add(text: "Hora de acordar!", date: when, isTimer: false, isAlarm: true)
         }
-        if settings.allowMovement, let g = LooiGesture.from(action: r.action) {
+        if settings.allowMovement && robot.isReady && r.action.contains("mapear") {
+            stayMode = false
+            afterSpeech = { [weak self] in self?.robot.mapTable() }
+        } else if settings.allowMovement && robot.isReady && r.action.contains("centro") {
+            robot.goToCenter()
+        } else if settings.allowMovement, let g = LooiGesture.from(action: r.action) {
             if g == .explore { stayMode = false }
             if !stayMode || !g.movesBase { robot.play(g) }
         }
@@ -648,6 +689,24 @@ final class Companion: ObservableObject {
             guard robot.isReady else { sayBodyOffline(); return true }
             robot.setLight(false)
             say("Farol apagado.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
+        if s.contains("mapea") || s.contains("mapear") || s.contains("mapa da mesa") || s.contains("medir a mesa") || s.contains("mede a mesa") {
+            guard robot.isReady else { sayBodyOffline(); return true }
+            stayMode = false
+            conversation = false
+            afterSpeech = { [weak self] in self?.robot.mapTable() }
+            say("Vou mapear a mesa! Leva uns dois minutinhos. Deixa o caminho livre.", emotion: .happy, listenAfter: false)
+            return true
+        }
+        if (s.contains("centro") || s.contains("meio")) && (s.contains("vai") || s.contains("volta") || s.contains("ir ")) {
+            guard robot.isReady else { sayBodyOffline(); return true }
+            conversation = false
+            if robot.goToCenter() {
+                say("Indo para o centro da mesa.", emotion: .happy, listenAfter: false)
+            } else {
+                say("Ainda não tenho o mapa da mesa. Diga: mapear a mesa.", emotion: .confused, listenAfter: false)
+            }
             return true
         }
         if s.contains("explor") || s.contains("passear") || s.contains("passeia") {
@@ -924,6 +983,7 @@ final class Companion: ObservableObject {
 
     private func getAngry() {
         lastActivity = Date()
+        endLive()
         listener.stop()
         conversation = false
         if mode == .sleeping { setMode(.idle) }
@@ -1025,6 +1085,13 @@ final class Companion: ObservableObject {
             }
         case .docked(let on):
             if on { face.show(.happy, for: 1.5) }
+        case .mapDone:
+            face.show(.happy, for: 2)
+            petXP(3)
+            if mode == .idle {
+                let s = robot.map.summary
+                say("Terminei! Pelo meu mapa, " + s + ".", emotion: .happy, listenAfter: false)
+            }
         }
     }
 
@@ -1164,7 +1231,7 @@ final class Companion: ObservableObject {
     // MARK: Lembretes e timers
 
     private func checkReminders() {
-        guard mode == .idle || mode == .listening || mode == .sleeping else { return }
+        guard live == nil, mode == .idle || mode == .listening || mode == .sleeping else { return }
         guard let r = reminders.popDue() else { return }
         if r.alarm {
             startAlarm()
@@ -1223,7 +1290,7 @@ final class Companion: ObservableObject {
         - \(languageRule)
         - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "memoria": "", "timer_segundos": 0, "lembrete_texto": "", "lembrete_quando": "", "casa": "", "jogo": ""}
         - emocao: neutro, feliz, rindo, triste, bravo, surpreso, assustado, sonolento, pensativo, apaixonado, curioso, confuso ou irritado.
-        - acao: nenhuma, explorar (andar sozinho pela mesa por uns 45 segundos), sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
+        - acao: nenhuma, explorar (andar sozinho pela mesa por uns 45 segundos), mapear (mapear a mesa inteira e ir para o centro), centro (ir para o centro da mesa mapeada), sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
         - luz: ligar, desligar ou manter (o farol/lanterna da frente do corpo).
         - Se o corpo estiver desconectado, você não consegue se mexer nem acender o farol: diga isso e peça para a pessoa abrir o controle e tocar em Conectar.
         - memoria: um fato curto e importante sobre a pessoa para guardar na memória (ex.: aniversário, gosto, plano), ou "" se não houver nada novo.
@@ -1243,6 +1310,8 @@ final class Companion: ObservableObject {
         p += "\n- Agenda do iPhone: \(settings.useCalendar ? agenda.summary : "desligada nos ajustes")."
         p += "\n- Listas: \(lists.summary). Se perguntarem o que tem numa lista, leia os itens."
         p += "\n- Cidade da pessoa: \(settings.city). Use-a para clima e notícias locais."
+        p += "\n- Mapa da mesa (feito por você explorando): \(robot.map.summary). Para mapear a mesa ou ir para o centro, use acao \"mapear\" ou \"centro\"."
+
         if home.ready && !home.devices.isEmpty {
             p += "\n- CASA INTELIGENTE (Smart Life, controle direto). Aparelhos:\n\(home.promptSummary)"
             p += "\n- Para controlar esses aparelhos, inclua no JSON \"dispositivos\": [{\"id\": \"d1\", \"propriedades\": {\"switch_led\": true}}] (pode ter vários). Use só os códigos de \"controles\" e valores dentro da faixa. Brilho em porcentagem: converta para a faixa (50% de 10-1000 = 500). Cor de lâmpada: work_mode \"colour\" e o código de cor (ex.: colour_data_v2) como texto JSON {\"h\":0-360,\"s\":0-1000,\"v\":0-1000}; luz branca: work_mode \"white\". Se o aparelho estiver OFFLINE, diga isso e não mande comando. Se não der para saber qual aparelho, pergunte. Para dizer se algo está ligado, use os valores de \"agora\" (true = ligado)."
@@ -2053,6 +2122,7 @@ extension Companion {
             g.see(h?.shape)
             return
         }
+        guard live == nil else { return }
         let now = Date()
         guard let h = h else {
             handShape = nil
@@ -2610,6 +2680,413 @@ extension Companion {
             } else {
                 self.heard(text)
             }
+        }
+    }
+}
+
+// MARK: - 3.5: conversa ao vivo (Gemini Live)
+
+extension Companion {
+    var liveAvailable: Bool {
+        settings.liveMode && !liveFailed && live == nil
+            && !settings.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Volta a tentar a conversa ao vivo (depois de uma falha).
+    func retryLive() {
+        liveFailed = false
+        liveStatus = ""
+    }
+
+    private var liveModels: [String] {
+        let chosen = settings.liveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        var list = [chosen.isEmpty ? "gemini-3.8-live" : chosen]
+        for m in ["gemini-3.8-live", "gemini-3.1-flash-live-preview"] where !list.contains(m) { list.append(m) }
+        return list
+    }
+
+    private func startLive(preroll: Data?) {
+        guard live == nil else { return }
+        guard permissionsOK else {
+            ensurePermissions { [weak self] ok in
+                guard let self = self else { return }
+                if ok { self.startLive(preroll: preroll) } else { self.startListening() }
+            }
+            return
+        }
+        listener.stop()
+        voice.stop()
+        afterSpeech = nil
+        conversation = true
+        stickyCaption = false
+        caption = "Pode falar…"
+        liveUser = ""
+        liveModelText = ""
+        liveAfter = []
+        setMode(.listening)
+        liveActive = true
+        refreshAgenda(force: false)
+        let session = LiveSession(key: settings.geminiKey, models: liveModels, system: livePrompt(),
+                                  voice: settings.geminiVoice, tools: liveTools())
+        session.onEvent = { [weak self, weak session] e in
+            guard let self = self, let s = session, self.live === s else { return }
+            self.liveEvent(e, s)
+        }
+        live = session
+        session.start(preroll: preroll)
+        armLiveIdle(15)
+    }
+
+    /// Encerra a conversa ao vivo e volta a esperar o "Hey Looi".
+    func endLive() {
+        guard let s = live else { return }
+        live = nil
+        s.stop()
+        finishLive()
+    }
+
+    private func finishLive() {
+        liveIdleWork?.cancel()
+        liveActive = false
+        conversation = false
+        if !stickyCaption { caption = "" }
+        if mode == .listening || mode == .speaking || mode == .thinking { setMode(.idle) }
+        let actions = liveAfter
+        liveAfter = []
+        actions.forEach { $0() }
+    }
+
+    private func armLiveIdle(_ seconds: TimeInterval) {
+        liveIdleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, let l = self.live, !l.playing else { return }
+            self.endLive()
+        }
+        liveIdleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    private func liveEvent(_ e: LiveSession.Event, _ s: LiveSession) {
+        lastActivity = Date()
+        switch e {
+        case .ready:
+            liveStatus = "Conversa ao vivo funcionando" + (s.echoCancel ? " (com cancelamento de eco)." : ".")
+        case .userText(let t):
+            liveUser = t
+            caption = t
+            armLiveIdle(15)
+            if mode != .speaking { setMode(.listening) }
+        case .modelText(let t):
+            liveModelText = t
+            caption = t
+        case .speaking(let on):
+            if on {
+                liveIdleWork?.cancel()
+                face.speakingEmotion = Companion.guessEmotion(liveModelText)
+                setMode(.speaking)
+            } else {
+                setMode(.listening)
+                if !liveAfter.isEmpty {
+                    endLive()
+                } else {
+                    armLiveIdle(12)
+                }
+            }
+        case .turnComplete:
+            let u = liveUser.trimmingCharacters(in: .whitespaces)
+            let m = liveModelText.trimmingCharacters(in: .whitespaces)
+            if !u.isEmpty { history.append(ChatTurn(fromUser: true, text: u)) }
+            if !m.isEmpty { history.append(ChatTurn(fromUser: false, text: m)) }
+            trimHistory()
+            if Companion.isGoodbye(u) { liveAfter.append({}) }
+            liveUser = ""
+            liveModelText = ""
+            petXP(1)
+            if !s.playing && !liveAfter.isEmpty { endLive() }
+        case .interrupted:
+            setMode(.listening)
+        case .toolCall(let id, let name, let args):
+            handleLiveTool(id: id, name: name, args: args, session: s)
+        case .closed(let error):
+            let wasReady = s.isReady
+            live = nil
+            if let err = error, !wasReady {
+                // Não conectou: usa o modo normal e avisa nos Ajustes.
+                liveFailed = true
+                liveStatus = "A conversa ao vivo não conectou: \(err). Estou usando o modo normal."
+                liveIdleWork?.cancel()
+                liveActive = false
+                setMode(.idle)
+                conversation = true
+                startListening()
+            } else {
+                if let err = error { liveStatus = "A conversa ao vivo caiu: \(err)" }
+                finishLive()
+            }
+        }
+    }
+
+    static func guessEmotion(_ t: String) -> Emotion {
+        let s = norm(t)
+        if s.contains("haha") || s.contains("hehe") || s.contains("kkk") { return .laugh }
+        if s.contains("que pena") || s.contains("triste") || s.contains("sinto muito") { return .sad }
+        if s.contains("uau") || s.contains("nossa") || s.contains("serio") { return .surprised }
+        if s.contains("hmm") || s.contains("deixa eu ver") { return .thinking }
+        return .happy
+    }
+
+    // MARK: Funções que a IA pode usar
+
+    private func fn(_ name: String, _ description: String, _ props: [String: [String: Any]] = [:], required: [String] = []) -> [String: Any] {
+        var d: [String: Any] = ["name": name, "description": description]
+        if !props.isEmpty {
+            d["parameters"] = ["type": "OBJECT", "properties": props, "required": required]
+        }
+        return d
+    }
+
+    private func liveTools() -> [[String: Any]] {
+        let str: (String) -> [String: Any] = { ["type": "STRING", "description": $0] }
+        let enumStr: ([String], String) -> [String: Any] = { ["type": "STRING", "enum": $0, "description": $1] }
+        var f: [[String: Any]] = [
+            fn("mover_robo", "Mexe o corpo do robô.", ["acao": enumStr(["explorar", "mapear_mesa", "ir_para_centro", "sim", "nao", "olhar_em_volta", "dancar", "rebolar", "girar", "frente", "tras", "olhar_cima", "olhar_baixo", "animado", "parar", "ficar_parado", "pode_andar"], "O movimento")], required: ["acao"]),
+            fn("farol", "Liga ou desliga o farol (lanterna) do corpo do robô.", ["ligar": ["type": "BOOLEAN"]], required: ["ligar"]),
+            fn("lembrete", "Cria um lembrete.", ["texto": str("O que lembrar"), "quando": str("Data e hora AAAA-MM-DDTHH:MM:SS (horário local)")], required: ["texto", "quando"]),
+            fn("timer", "Cria um timer.", ["segundos": ["type": "INTEGER"]], required: ["segundos"]),
+            fn("despertador", "Marca o despertador (o robô toca alarme, dança e acende o farol).", ["quando": str("Data e hora AAAA-MM-DDTHH:MM:SS")], required: ["quando"]),
+            fn("lista", "Mexe numa lista (compras, tarefas...).", ["nome": str("Nome da lista, ex.: compras"),
+                                                                    "adicionar": ["type": "ARRAY", "items": ["type": "STRING"]],
+                                                                    "remover": ["type": "ARRAY", "items": ["type": "STRING"]],
+                                                                    "limpar": ["type": "BOOLEAN"]], required: ["nome"]),
+            fn("agenda_criar", "Cria um compromisso na agenda do iPhone.", ["titulo": str("Título"), "inicio": str("AAAA-MM-DDTHH:MM:SS"), "fim": str("AAAA-MM-DDTHH:MM:SS (opcional)")], required: ["titulo", "inicio"]),
+            fn("guardar_memoria", "Guarda um fato importante sobre a pessoa.", ["fato": str("O fato")], required: ["fato"]),
+            fn("jogo", "Abre um jogo na tela (depois que você terminar de falar).", ["nome": enumStr(["pong", "quebra_blocos", "estrelas", "pedra_papel_tesoura", "memoria", "adivinhe_numero"], "O jogo")], required: ["nome"]),
+            fn("acao_especial", "Ações do robô que acontecem depois que você terminar de falar.", ["acao": enumStr(["tirar_foto", "dormir", "boa_noite", "modo_foco", "parar_foco", "modo_vigia", "parar_vigia", "modo_crianca", "sair_modo_crianca", "resumo_bom_dia"], "A ação")], required: ["acao"]),
+            fn("ver_camera", "Olha pela câmera frontal e recebe a imagem (para descrever o que vê ou ler um texto).", ["ler_texto": ["type": "BOOLEAN", "description": "true para ler papel, rótulo ou tela"]]),
+            fn("encerrar_conversa", "Encerra a conversa (use quando a pessoa se despedir).")
+        ]
+        if home.ready && !home.devices.isEmpty {
+            f.append(fn("controlar_aparelho", "Controla um aparelho do Smart Life.", ["id": str("Id curto do aparelho, ex.: d1"),
+                                                                                     "propriedades": str("JSON com códigos e valores, ex.: {\"switch_led\": true, \"bright_value\": 500}")], required: ["id", "propriedades"]))
+        }
+        if !settings.homeShortcuts.isEmpty {
+            f.append(fn("atalho_casa", "Roda um atalho do iPhone (casa inteligente).", ["nome": enumStr(settings.homeShortcuts, "Nome do atalho")], required: ["nome"]))
+        }
+        var tools: [[String: Any]] = [["functionDeclarations": f]]
+        if settings.webSearch { tools.append(["googleSearch": [String: Any]()]) }
+        return tools
+    }
+
+    private func livePrompt() -> String {
+        let name = settings.robotName.trimmingCharacters(in: .whitespaces).isEmpty ? "Looi" : settings.robotName
+        let user = settings.userName.trimmingCharacters(in: .whitespaces)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "pt_BR")
+        df.dateFormat = "EEEE, d 'de' MMMM 'de' yyyy, HH:mm"
+        var status = robot.isReady ? "corpo conectado" : "corpo desconectado (só o rosto funciona)"
+        if let b = robot.battery { status += ", bateria do corpo \(b)%" }
+        let memories = settings.memories.suffix(25).map { "- \($0)" }.joined(separator: "\n")
+        var p = """
+        Você é \(name), um robô de mesa LOOI. Seu corpo é uma base com esteiras que anda, gira e inclina a cabeça; seu rosto são dois olhos animados na tela de um iPhone.
+        Personalidade: \(settings.personality)
+        """
+        if !user.isEmpty { p += "\nA pessoa com quem você conversa se chama \(user)." }
+        p += "\nAgora é \(df.string(from: Date())). Estado: \(status). Cidade da pessoa: \(settings.city)."
+        if !memories.isEmpty { p += "\nCoisas que você lembra sobre a pessoa:\n\(memories)" }
+        p += """
+
+        COMO CONVERSAR (você ouve a voz da pessoa e responde falando):
+        - \(englishMode ? "MODO PROFESSOR DE INGLÊS: converse em inglês simples, corrija os erros com gentileza e, no fim de cada fala, traduza tudo para o português do Brasil." : "Fale em português do Brasil, com sotaque brasileiro, de forma natural, animada e curta (1 a 3 frases), como um robozinho de estimação simpático.")
+        - Te chamam de "\(name)", "Hey \(name)" ou "Ei \(name)". Se a pessoa só te chamou, responda curto, tipo "Oi! Pode falar."
+        - Responda rápido e direto. Se não entendeu, peça para repetir.
+        - Para agir no mundo, use as funções (mexer o corpo, farol, lembrete, timer, despertador, lista, agenda, memória, jogos, foto, câmera, casa). Depois de usar uma função, diga em poucas palavras o que fez.
+        - Se perguntarem o que você está vendo, ou pedirem para ler algo, use ver_camera.
+        - Quiz, charadas, adivinhações e histórias: conduza você mesmo, falando.
+        - Quando a pessoa se despedir ou disser que é só isso, despeça-se e use encerrar_conversa.
+        """
+        if settings.webSearch {
+            p += "\n- Você TEM a pesquisa do Google: use para clima, notícias, resultados, preços e qualquer fato atual. Nunca diga que não tem internet."
+        }
+        if !robot.isReady { p += "\n- O corpo está desconectado: você não consegue se mexer nem acender o farol agora." }
+        if stayMode { p += "\n- Você está no modo FICAR: não ande nem gire." }
+        if !settings.allowMovement { p += "\n- O movimento está desligado: não use mover_robo." }
+        p += "\n- Lembretes e timers ativos: \(reminders.summary)."
+        p += "\n- Agenda do iPhone: \(settings.useCalendar ? agenda.summary : "desligada nos ajustes")."
+        p += "\n- Listas: \(lists.summary)."
+        p += "\n- Mapa da mesa (feito por você explorando): \(robot.map.summary). Para mapear ou ir ao centro, use mover_robo com mapear_mesa ou ir_para_centro."
+        if home.ready && !home.devices.isEmpty {
+            p += "\n- CASA INTELIGENTE (Smart Life). Aparelhos:\n\(home.promptSummary)"
+            p += "\n- Para controlar, use controlar_aparelho com o id curto e um JSON com os códigos de \"controles\" (ex.: {\"switch_led\": false}). Brilho em %: converta para a faixa. Cor: work_mode \"colour\" e o código de cor como texto JSON {\"h\":0-360,\"s\":0-1000,\"v\":0-1000}. Se estiver OFFLINE, avise. Para saber se algo está ligado, use os valores de \"agora\"."
+        }
+        if settings.petMode { p += "\n- Você também é um bichinho virtual: \(pet.summary)." }
+        if let f = focus, !f.resting { p += "\n- A pessoa está no modo foco: seja bem breve." }
+        if settings.kidMode {
+            p += "\n- MODO CRIANÇA: você conversa com uma criança. Palavras simples, carinho, nada impróprio ou assustador."
+        }
+        return p
+    }
+
+    private func handleLiveTool(id: String, name: String, args: [String: Any], session s: LiveSession) {
+        let ok: [String: Any] = ["ok": true]
+        func reply(_ r: [String: Any]) { s.respond(id: id, name: name, result: r) }
+        func later(_ action: @escaping () -> Void) { liveAfter.append(action) }
+        let t: (String) -> String = { Brain.text(args[$0]) }
+
+        switch name {
+        case "mover_robo":
+            let a = Companion.norm(t("acao"))
+            switch a {
+            case "parar":
+                robot.stop()
+                reply(ok)
+            case "ficar_parado":
+                setStay(true)
+                reply(ok)
+            case "pode_andar":
+                setStay(false)
+                reply(ok)
+            case "mapear_mesa":
+                guard robot.isReady else { reply(["ok": false, "motivo": "o corpo está desconectado"]); return }
+                later { [weak self] in
+                    self?.stayMode = false
+                    self?.robot.mapTable()
+                }
+                reply(["ok": true, "info": "Vou mapear a mesa por até 2 minutos e meio e depois ir para o centro."])
+            case "ir_para_centro":
+                guard robot.isReady else { reply(["ok": false, "motivo": "o corpo está desconectado"]); return }
+                reply(robot.goToCenter() ? ok : ["ok": false, "motivo": "ainda não tenho o mapa da mesa"])
+            default:
+                guard robot.isReady else { reply(["ok": false, "motivo": "o corpo está desconectado"]); return }
+                guard settings.allowMovement, let g = LooiGesture.from(action: a) else {
+                    reply(["ok": false, "motivo": "movimento desligado ou desconhecido"])
+                    return
+                }
+                if g == .explore { stayMode = false }
+                if !stayMode || !g.movesBase { robot.play(g) }
+                reply(ok)
+            }
+        case "farol":
+            guard robot.isReady else { reply(["ok": false, "motivo": "o corpo está desconectado"]); return }
+            robot.setLight(Brain.flag(args["ligar"]))
+            reply(ok)
+        case "lembrete":
+            guard let when = Reminders.parseDate(t("quando")), when > Date() else {
+                reply(["ok": false, "motivo": "data inválida ou no passado"])
+                return
+            }
+            reminders.add(text: t("texto"), date: when, isTimer: false)
+            reply(ok)
+        case "timer":
+            let secs = Brain.number(args["segundos"])
+            guard secs > 0 else { reply(["ok": false, "motivo": "duração inválida"]); return }
+            reminders.add(text: "O timer de \(Reminders.durationText(secs)) acabou!", date: Date().addingTimeInterval(TimeInterval(secs)), isTimer: true)
+            reply(ok)
+        case "despertador":
+            guard let when = Reminders.parseDate(t("quando")), when > Date() else {
+                reply(["ok": false, "motivo": "data inválida ou no passado"])
+                return
+            }
+            reminders.add(text: "Hora de acordar!", date: when, isTimer: false, isAlarm: true)
+            reply(ok)
+        case "lista":
+            applyListChange(name: t("nome"), add: Brain.strings(args["adicionar"]), remove: Brain.strings(args["remover"]),
+                            clear: Brain.flag(args["limpar"]))
+            reply(["ok": true, "listas": lists.summary])
+        case "agenda_criar":
+            guard let start = Reminders.parseDate(t("inicio")) else { reply(["ok": false, "motivo": "data inválida"]); return }
+            agenda.addEvent(title: t("titulo"), start: start, end: Reminders.parseDate(t("fim"))) { done in
+                reply(done ? ok : ["ok": false, "motivo": "sem acesso à agenda (liberar em Ajustes do iPhone > Looi Livre > Calendários)"])
+            }
+        case "guardar_memoria":
+            settings.addMemory(t("fato"))
+            reply(ok)
+        case "jogo":
+            let g = Companion.norm(t("nome"))
+            later { [weak self] in
+                guard let self = self else { return }
+                switch g {
+                case "pong": self.startGame(.pong)
+                case "quebra_blocos": self.startGame(.breakout)
+                case "estrelas": self.startGame(.stars)
+                case "pedra_papel_tesoura": self.startRPS()
+                case "memoria": self.startSimon()
+                case "adivinhe_numero": self.startNumberGame()
+                default: break
+                }
+            }
+            reply(ok)
+        case "acao_especial":
+            let a = Companion.norm(t("acao"))
+            later { [weak self] in
+                guard let self = self else { return }
+                switch a {
+                case "tirar_foto": self.takePhoto(announce: false)
+                case "dormir": self.goToSleep()
+                case "boa_noite":
+                    let sc = self.settings.nightShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.goToSleep()
+                    if !sc.isEmpty {
+                        self.sleepOnReturn = true
+                        self.runHome(sc)
+                    }
+                case "modo_foco": self.startFocus(announce: false)
+                case "parar_foco": self.focus = nil
+                case "modo_vigia": self.startGuard(announce: false)
+                case "parar_vigia": self.stopGuard(announce: false)
+                case "modo_crianca": self.settings.kidMode = true
+                case "sair_modo_crianca": self.settings.kidMode = false
+                case "resumo_bom_dia": self.morningBriefing()
+                default: break
+                }
+            }
+            reply(ok)
+        case "ver_camera":
+            let reading = Brain.flag(args["ler_texto"])
+            withCamera { [weak self] ready in
+                guard let self = self, self.live === s else { return }
+                guard ready else {
+                    reply(["ok": false, "motivo": "câmera indisponível"])
+                    return
+                }
+                let once = OnceFlag()
+                let deliver: (Data?) -> Void = { data in
+                    guard once.take() else { return }
+                    if let d = data {
+                        s.sendImage(d)
+                        reply(["ok": true, "info": "A imagem da câmera foi enviada agora; descreva o que vê."])
+                    } else {
+                        reply(["ok": false, "motivo": "não consegui tirar a foto"])
+                    }
+                }
+                if reading {
+                    self.tracker.snapshotHD(maxSide: 1600, deliver)
+                } else {
+                    self.tracker.snapshot(maxSide: 768, deliver)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { deliver(nil) }
+                self.releaseCameraLater()
+            }
+        case "encerrar_conversa":
+            later {}
+            reply(ok)
+        case "controlar_aparelho":
+            var props: [String: Any] = [:]
+            if let o = args["propriedades"] as? [String: Any] {
+                props = o
+            } else if let data = t("propriedades").data(using: .utf8),
+                      let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                props = o
+            }
+            guard !props.isEmpty else { reply(["ok": false, "motivo": "propriedades inválidas"]); return }
+            runDeviceCommands([(id: t("id"), props: props)]) { problems in
+                reply(problems.isEmpty ? ok : ["ok": false, "motivo": problems.joined(separator: "; ")])
+            }
+        case "atalho_casa":
+            let n = t("nome")
+            later { [weak self] in self?.runHome(n) }
+            reply(ok)
+        default:
+            reply(["ok": false, "motivo": "função desconhecida"])
         }
     }
 }

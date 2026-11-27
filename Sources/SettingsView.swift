@@ -21,6 +21,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 aiSection
+                liveSection
                 wakeSection
                 robotSection
                 Section("Personalidade") {
@@ -115,6 +116,30 @@ struct SettingsView: View {
             Text("Inteligência artificial")
         } footer: {
             Text("A chave fica guardada só neste iPhone. O Gemini tem uma faixa gratuita com limites; a OpenAI cobra por uso (defina um limite de gasto no site dela).")
+        }
+    }
+
+    private var liveSection: some View {
+        Section {
+            Toggle("Conversa ao vivo (ouve direto e responde na hora)", isOn: $s.liveMode)
+            if s.liveMode {
+                HStack {
+                    Text("Modelo ao vivo")
+                    TextField("gemini-3.8-live", text: $s.liveModel)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
+                if !bot.liveStatus.isEmpty {
+                    Text(bot.liveStatus).font(.footnote)
+                        .foregroundColor(bot.liveStatus.hasPrefix("Conversa ao vivo funcionando") ? .green : .orange)
+                }
+                Button("Tentar a conversa ao vivo de novo") { bot.retryLive() }
+            }
+        } header: {
+            Text("Conversa ao vivo (Gemini Live)")
+        } footer: {
+            Text("Com isso ligado, depois do \"Hey Looi\" (ou de um toque na tela) a IA ouve a sua voz direto e responde falando em tempo real, como o app oficial. Você pode interromper falando por cima. Toque na tela para cortar a fala; toque de novo para encerrar. Usa a chave do Gemini. Se não conectar, ele volta sozinho para o modo normal.")
         }
     }
 

@@ -14,6 +14,8 @@ enum LooiEvent {
     case lifted
     case putDown
     case power(Bool)
+    /// Terminou de mapear a mesa.
+    case mapDone
 }
 
 /// Gestos montados só com comandos já confirmados pela comunidade (andar/virar e cabeça).
@@ -95,6 +97,11 @@ final class LooiRobot: NSObject, ObservableObject {
     @Published private(set) var log: [String] = []
     @Published private(set) var nearby: [NearbyDevice] = []
     @Published private(set) var isExploring = false
+    @Published private(set) var isMapping = false
+    /// Mapa da mesa (feito ao explorar).
+    let map = TableMap()
+    /// Quantos cm por segundo ele anda com velocidade 30 (calibrável).
+    var cmPerSecAt30 = 8.0
 
     var onEvent: ((LooiEvent) -> Void)?
     var maxSpeed = 50
@@ -135,6 +142,26 @@ final class LooiRobot: NSObject, ObservableObject {
     private var exploreUntil = Date.distantPast
     private var exploreStep = 0 // 0 frente, 1 ré, 2 girando
     private var exploreStepUntil = Date.distantPast
+    // Mapa: posição estimada (cm) e direção (rad) — direção pelo giroscópio do iPhone.
+    private let gyro = HeadingSensor()
+    private var gyroOffset = 0.0
+    private var gyroUsable = false
+    private var poseX = 0.0
+    private var poseY = 0.0
+    private var odoHeading = 0.0
+    private var lastOdo: Date?
+    private enum ExState { case calibrating, forward, backing, turning, goTo }
+    private var exState: ExState = .forward
+    private var exTarget = 0.0
+    private var exStateUntil = Date.distantPast
+    private var exLegUntil = Date.distantPast
+    private var exTurnDir = 1
+    private var exCalStart = 0.0
+    private var exGoal: (x: Double, y: Double)?
+    private var exNoFrontier = 0
+    private var mappingMode = false
+    private var lastEdgeLeft = false
+    private var lastEdgeRight = false
 
     private static let mainService = CBUUID(string: "00FF")
     private let variantKey = "looi.handshakeVariant"
@@ -412,6 +439,7 @@ final class LooiRobot: NSObject, ObservableObject {
         }
         if s > 0 && frontBlocked { s = 0 }
         if s < 0 && cliff.count >= 4 && (cliff[2] == 0 || cliff[3] == 0) { s = 0 }
+        updateOdometry(s: s, t: t, now: now)
         let isZero = s == 0 && t == 0
         // Parado: manda "00 00" a cada 250 ms para manter a conexão viva.
         if isZero && lastSentZero && tickCount % 5 != 0 { return }
@@ -454,19 +482,65 @@ final class LooiRobot: NSObject, ObservableObject {
 
     // MARK: Explorar a mesa
 
-    /// Anda sozinho pela mesa: vai para frente, e na beirada ou obstáculo dá ré e vira.
-    func explore(for seconds: TimeInterval = 45) {
+    /// Anda sozinho pela mesa, em linha reta (giroscópio), marcando as beiradas no mapa
+    /// e escolhendo sempre o lado que ainda não conhece. mapping = mapear a mesa inteira.
+    func explore(for seconds: TimeInterval = 45, mapping: Bool = false) {
         guard isReady else { return }
         stop()
+        map.reset()
+        poseX = 0
+        poseY = 0
+        odoHeading = 0
+        lastOdo = nil
+        gyro.start()
+        gyroUsable = gyro.available
+        gyroOffset = gyro.heading
+        mappingMode = mapping
+        isMapping = mapping
+        exNoFrontier = 0
+        exGoal = nil
         exploreUntil = Date().addingTimeInterval(seconds)
-        exploreStep = 0
-        exploreStepUntil = Date().addingTimeInterval(Double.random(in: 2...4))
+        exTarget = 0
+        // Primeiro um giro curtinho para conferir o giroscópio.
+        exState = gyroUsable ? .calibrating : .forward
+        exStateUntil = Date().addingTimeInterval(0.7)
+        exLegUntil = Date().addingTimeInterval(legDuration)
+        exCalStart = 0
         isExploring = true
+        map.status = mapping ? "Mapeando a mesa…" : "Explorando…"
         setHead(min(255, headCenter + 25))
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.exploreTick() }
         RunLoop.main.add(t, forMode: .common)
         exploreTimer = t
-        addLog("Explorando a mesa por \(Int(seconds)) s")
+        addLog(mapping ? "Mapeando a mesa (até \(Int(seconds)) s)" : "Explorando a mesa por \(Int(seconds)) s")
+    }
+
+    /// Mapeia a mesa inteira (até ~2,5 minutos) e no fim vai para o centro.
+    func mapTable() {
+        explore(for: 150, mapping: true)
+    }
+
+    /// Vai para o centro da mesa mapeada. Devolve false se ainda não há mapa.
+    @discardableResult
+    func goToCenter() -> Bool {
+        guard isReady, let c = map.center else { return false }
+        exploreTimer?.invalidate()
+        gyro.start()
+        if !isExploring {
+            gyroUsable = gyro.available
+            gyroOffset = gyro.heading - odoHeading
+            lastOdo = nil
+        }
+        isExploring = true
+        mappingMode = false
+        exGoal = c
+        exState = .goTo
+        exploreUntil = Date().addingTimeInterval(25)
+        map.status = "Indo para o centro…"
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.exploreTick() }
+        RunLoop.main.add(t, forMode: .common)
+        exploreTimer = t
+        return true
     }
 
     func stopExplore() {
@@ -474,9 +548,102 @@ final class LooiRobot: NSObject, ObservableObject {
         exploreTimer = nil
         if isExploring {
             isExploring = false
+            isMapping = false
             speed = 0
             turn = 0
             setHead(headCenter)
+            gyro.stop()
+            map.save()
+            if map.status.hasSuffix("…") { map.status = "Mapa: " + map.summary }
+        }
+    }
+
+    private var legDuration: TimeInterval { mappingMode ? Double.random(in: 4...7) : Double.random(in: 2...4) }
+
+    static func angleDiff(_ a: Double, _ b: Double) -> Double {
+        atan2(sin(a - b), cos(a - b))
+    }
+
+    /// Atualiza a posição estimada (a cada 50 ms enquanto explora).
+    private func updateOdometry(s: Int, t: Int, now: Date) {
+        guard isExploring else {
+            lastOdo = nil
+            return
+        }
+        let dt = lastOdo.map { now.timeIntervalSince($0) } ?? 0
+        lastOdo = now
+        guard dt > 0, dt < 0.3 else { return }
+        if gyroUsable && gyro.running {
+            odoHeading = gyro.heading - gyroOffset
+        } else {
+            // Sem giroscópio: estimativa pelo comando (~90° por segundo com giro 42).
+            odoHeading += Double(t) / 42 * (.pi / 2) * dt
+        }
+        let v = Double(s) / 30 * cmPerSecAt30
+        poseX += v * dt * cos(odoHeading)
+        poseY += v * dt * sin(odoHeading)
+        map.setPose(x: poseX, y: poseY, h: odoHeading)
+    }
+
+    private func markEdges(_ c: [UInt8]) {
+        guard isExploring, c.count >= 4 else { return }
+        let fwd = 6.0
+        let side = 3.5
+        for (i, v) in c.enumerated() where v == 0 {
+            let f = i < 2 ? fwd : -fwd
+            let l = i % 2 == 0 ? side : -side
+            let x = poseX + cos(odoHeading) * f - sin(odoHeading) * l
+            let y = poseY + sin(odoHeading) * f + cos(odoHeading) * l
+            map.markEdge(x: x, y: y)
+        }
+        lastEdgeLeft = c[0] == 0
+        lastEdgeRight = c[1] == 0
+    }
+
+    private func chooseHeading(afterEdge: Bool, now: Date) {
+        let h = odoHeading
+        var best = h + .pi
+        var bestValue = -Double.infinity
+        for k in 0..<12 {
+            let cand = h + Double(k) * (.pi / 6)
+            let rel = LooiRobot.angleDiff(cand, h)
+            if afterEdge && abs(rel) < 1.0 { continue }
+            let sc = map.score(fromX: poseX, y: poseY, heading: cand)
+            var value = Double(sc.fresh) + sc.free * 0.05
+            if afterEdge && lastEdgeLeft && !lastEdgeRight && rel > 0 && rel < 2.2 { value -= 3 }
+            if afterEdge && lastEdgeRight && !lastEdgeLeft && rel < 0 && rel > -2.2 { value -= 3 }
+            value += Double.random(in: 0...1.5)
+            if value > bestValue {
+                bestValue = value
+                best = cand
+            }
+        }
+        if mappingMode {
+            exNoFrontier = bestValue < 3 ? exNoFrontier + 1 : 0
+            if exNoFrontier >= 4 && map.edges.count >= 8 {
+                finishMapping()
+                return
+            }
+        }
+        let diff = LooiRobot.angleDiff(best, h)
+        exTarget = h + diff
+        exTurnDir = diff >= 0 ? 1 : -1
+        exState = .turning
+        exStateUntil = now.addingTimeInterval(gyroUsable ? 4 : max(0.3, abs(diff) / (.pi / 2)))
+    }
+
+    private func finishMapping() {
+        map.save()
+        map.status = "Mapa: " + map.summary
+        if let c = map.center {
+            exGoal = c
+            exState = .goTo
+            exploreUntil = Date().addingTimeInterval(25)
+            mappingMode = false
+            isMapping = false
+        } else {
+            stopExplore()
+            onEvent?(.mapDone)
         }
     }
 
@@ -487,35 +654,88 @@ final class LooiRobot: NSObject, ObservableObject {
 
     private func exploreTick() {
         let now = Date()
-        guard isReady, isExploring, now < exploreUntil, !isLifted else {
+        guard isReady, isExploring, !isLifted else {
             stopExplore()
             return
         }
-        switch exploreStep {
-        case 0:
-            if frontBlocked {
-                exploreStep = 1
-                exploreStepUntil = now.addingTimeInterval(0.5)
-                move(speed: -28, turn: 0, for: 0.5)
-            } else if now > exploreStepUntil {
-                exploreStep = 2
-                let d = Double.random(in: 0.4...1.0)
-                exploreStepUntil = now.addingTimeInterval(d)
-                move(speed: 0, turn: Bool.random() ? 42 : -42, for: d)
+        if now >= exploreUntil {
+            if exState == .goTo || !mappingMode {
+                let wasGoing = exState == .goTo
+                stopExplore()
+                if wasGoing { onEvent?(.mapDone) }
             } else {
-                move(speed: 30, turn: 0, for: 0.3)
+                finishMapping()
             }
-        case 1:
-            if now > exploreStepUntil {
-                exploreStep = 2
-                let d = Double.random(in: 0.6...1.2)
-                exploreStepUntil = now.addingTimeInterval(d)
-                move(speed: 0, turn: Bool.random() ? 45 : -45, for: d)
+            return
+        }
+        let h = odoHeading
+        switch exState {
+        case .calibrating:
+            // Gira um pouco para a esquerda e confere se o giroscópio concorda.
+            if now < exStateUntil {
+                move(speed: 0, turn: 40, for: 0.2)
+            } else {
+                let moved = h - exCalStart
+                if moved < -0.1 {
+                    gyro.flipSign()
+                    gyroOffset = -gyroOffset
+                    odoHeading = gyro.heading - gyroOffset
+                } else if abs(moved) < 0.04 {
+                    gyroUsable = false
+                }
+                exTarget = odoHeading
+                exState = .forward
+                exLegUntil = now.addingTimeInterval(legDuration)
             }
-        default:
-            if now > exploreStepUntil {
-                exploreStep = 0
-                exploreStepUntil = now.addingTimeInterval(Double.random(in: 1.5...4))
+        case .forward:
+            if frontBlocked {
+                exState = .backing
+                exStateUntil = now.addingTimeInterval(0.45)
+                move(speed: -26, turn: 0, for: 0.45)
+                return
+            }
+            if now > exLegUntil {
+                chooseHeading(afterEdge: false, now: now)
+                return
+            }
+            // Segura a direção com o giroscópio (anda em linha reta de verdade).
+            let err = LooiRobot.angleDiff(exTarget, h)
+            let corr = gyroUsable ? Int(max(-18, min(18, err * 40))) : 0
+            move(speed: 30, turn: corr, for: 0.3)
+        case .backing:
+            if now > exStateUntil {
+                chooseHeading(afterEdge: true, now: now)
+            }
+        case .turning:
+            let err = LooiRobot.angleDiff(exTarget, h)
+            if (gyroUsable && abs(err) < 0.12) || now > exStateUntil {
+                move(speed: 0, turn: 0, for: 0.05)
+                exTarget = odoHeading
+                exState = .forward
+                exLegUntil = now.addingTimeInterval(legDuration)
+            } else {
+                let dir = gyroUsable ? (err > 0 ? 1 : -1) : exTurnDir
+                move(speed: 0, turn: dir * (abs(err) < 0.5 ? 30 : 42), for: 0.25)
+            }
+        case .goTo:
+            guard let g = exGoal else {
+                stopExplore()
+                onEvent?(.mapDone)
+                return
+            }
+            let dx = g.x - poseX
+            let dy = g.y - poseY
+            if hypot(dx, dy) < 5 || frontBlocked {
+                exGoal = nil
+                stopExplore()
+                onEvent?(.mapDone)
+                return
+            }
+            let err = LooiRobot.angleDiff(atan2(dy, dx), h)
+            if abs(err) > 0.35 {
+                move(speed: 0, turn: (err > 0 ? 1 : -1) * 36, for: 0.25)
+            } else {
+                move(speed: 28, turn: gyroUsable ? Int(max(-18, min(18, err * 40))) : 0, for: 0.3)
             }
         }
     }
@@ -650,6 +870,10 @@ final class LooiRobot: NSObject, ObservableObject {
         case 0x0E where b.count >= 3:
             frontDistance = Int(b[1]) | (Int(b[2]) << 8)
             frontDistanceAt = Date()
+            if isExploring, let d = frontDistance, d > 0 && d < 80 {
+                let f = 6.0 + Double(d) / 10
+                map.markObstacle(x: poseX + cos(odoHeading) * f, y: poseY + sin(odoHeading) * f)
+            }
         default:
             break
         }
@@ -667,6 +891,7 @@ final class LooiRobot: NSObject, ObservableObject {
         let moving = Date() < motionDeadline
         cliff = c
         let allZero = c.allSatisfy { $0 == 0 }
+        if !allZero { markEdges(c) }
         isLifted = allZero
         if allZero && !wasLifted {
             stop()

@@ -187,6 +187,7 @@ struct CaptionBar: View {
     private var text: String {
         switch bot.mode {
         case .listening:
+            if bot.liveActive { return bot.caption.isEmpty ? "Pode falar…" : bot.caption }
             return listener.partial.isEmpty ? "Estou ouvindo…" : listener.partial
         case .thinking:
             return bot.caption

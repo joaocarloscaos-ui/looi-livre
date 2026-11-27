@@ -167,6 +167,11 @@ final class AppSettings: ObservableObject {
     @Published var petMode: Bool { didSet { d.set(petMode, forKey: "petMode") } }
     /// Chave pessoal do Smart Life / Tuya (começa com sk-).
     @Published var tuyaKey: String { didSet { Keychain.set(tuyaKey, for: "tuya") } }
+    /// Conversa ao vivo (Gemini Live): ouve direto e responde falando, bem mais rápido.
+    @Published var liveMode: Bool { didSet { d.set(liveMode, forKey: "liveMode") } }
+    @Published var liveModel: String { didSet { d.set(liveModel, forKey: "liveModel") } }
+    /// Calibração do mapa: cm por segundo andando com velocidade 30.
+    @Published var cmPerSec: Double { didSet { d.set(cmPerSec, forKey: "cmPerSec") } }
 
     init() {
         let d = UserDefaults.standard
@@ -230,6 +235,9 @@ final class AppSettings: ObservableObject {
         breakMinutes = d.object(forKey: "breakMinutes") as? Double ?? 5
         petMode = d.object(forKey: "petMode") as? Bool ?? true
         tuyaKey = Keychain.get("tuya")
+        liveMode = d.object(forKey: "liveMode") as? Bool ?? true
+        liveModel = d.string(forKey: "liveModel") ?? "gemini-3.8-live"
+        cmPerSec = d.object(forKey: "cmPerSec") as? Double ?? 8
     }
 
     var telegramReady: Bool {
