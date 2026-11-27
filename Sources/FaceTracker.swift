@@ -12,7 +12,7 @@ enum ScreenOrientation {
 
 /// Formato da mão que a câmera viu.
 enum HandShape: String {
-    case open, fist, scissors, thumbsUp, other
+    case open, fist, scissors, thumbsUp, ok, other
 
     var emoji: String {
         switch self {
@@ -20,6 +20,7 @@ enum HandShape: String {
         case .fist: return "✊"
         case .scissors: return "✌️"
         case .thumbsUp: return "👍"
+        case .ok: return "👌"
         case .other: return "🤚"
         }
     }
@@ -319,7 +320,11 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
 
         let count = [index, middle, ring, little].filter { $0 }.count
         let shape: HandShape
-        if count >= 4 || (count == 3 && index && middle && ring && thumbOut) {
+        let pinch = thumbTip.flatMap { t in p(.indexTip).map { dist(t, $0) } }
+        if let d = pinch, d < scale * 0.32, middle, ring, little {
+            // 👌: polegar encostado no indicador, os outros três dedos esticados.
+            shape = .ok
+        } else if count >= 4 || (count == 3 && index && middle && ring && thumbOut) {
             shape = .open
         } else if index && middle && !ring && !little {
             shape = .scissors

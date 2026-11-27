@@ -137,7 +137,7 @@ struct SettingsView: View {
         } header: {
             Text("Ativação por voz")
         } footer: {
-            Text("Também aceita \"Ok \(wakeName)\" e \"Ei \(wakeName)\". Você pode falar tudo junto: \"Hey \(wakeName), que horas são?\". Para testar, fale a frase com esta tela aberta e veja em \"Ouvindo agora\" como o iPhone escreveu. Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone; isso é normal.")
+            Text("Também aceita \"Ei \(wakeName)\" e só \"\(wakeName)\". Se aparecer \"Siri and Dictation are disabled\", ative o Ditado: Ajustes do iPhone > Geral > Teclado > Ativar Ditado (a Siri pode continuar desligada). Você pode falar tudo junto: \"Hey \(wakeName), que horas são?\". Para testar, fale a frase com esta tela aberta e veja em \"Ouvindo agora\" como o iPhone escreveu. Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone; isso é normal.")
         }
     }
 
@@ -249,7 +249,7 @@ struct SettingsView: View {
             Toggle("Inverter direção do olhar", isOn: $s.mirrorGaze)
             Toggle("Virar o corpo para me seguir", isOn: $s.followFace)
             Toggle("Reagir quando eu comer ou beber", isOn: $s.foodReactions)
-            Toggle("Entender gestos da mão (acenar, joinha, palma)", isOn: $s.handGestures)
+            Toggle("Entender gestos da mão (acenar, joinha, palma, 👌 = foto)", isOn: $s.handGestures)
             Toggle("Sorrir quando eu sorrir", isOn: $s.smileMirror)
             if s.foodReactions {
                 Text("A câmera vê agora: \(bot.sceneLabels.isEmpty ? "…" : bot.sceneLabels)")

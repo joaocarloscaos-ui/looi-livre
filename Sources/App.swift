@@ -29,6 +29,7 @@ struct ContentView: View {
     @State private var showControl = false
     @State private var showSettings = false
     @State private var showPet = false
+    @State private var showGallery = false
 
     var body: some View {
         ZStack {
@@ -70,7 +71,7 @@ struct ContentView: View {
                 Spacer()
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    QuickBar(showPet: $showPet)
+                    QuickBar(showPet: $showPet, showGallery: $showGallery)
                     CaptionBar(listener: bot.listener)
                         .frame(maxWidth: .infinity)
                     Color.clear.frame(width: 200, height: 1)
@@ -121,6 +122,9 @@ struct ContentView: View {
         .sheet(isPresented: $showSettings) {
             SettingsView(bot: bot)
                 .environmentObject(settings)
+        }
+        .sheet(isPresented: $showGallery) {
+            GalleryView(gallery: bot.gallery)
         }
         .sheet(isPresented: $showPet) {
             PetView(pet: bot.pet, bot: bot)
@@ -193,6 +197,9 @@ struct CaptionBar: View {
         case .idle:
             if settings.currentKey.isEmpty { return "Toque na engrenagem para colocar a chave da IA" }
             if !bot.caption.isEmpty { return bot.caption }
+            if listener.dictationOff {
+                return "Ative o Ditado do iPhone (Ajustes > Geral > Teclado) para o \"Hey Looi\". Toque na tela para falar."
+            }
             if listener.isWaiting {
                 let n = settings.robotName.trimmingCharacters(in: .whitespaces)
                 return "Diga \"Hey \(n.isEmpty ? "Looi" : n)\" ou toque na tela"
@@ -207,6 +214,7 @@ struct QuickBar: View {
     @EnvironmentObject var bot: Companion
     @EnvironmentObject var settings: AppSettings
     @Binding var showPet: Bool
+    @Binding var showGallery: Bool
 
     var body: some View {
         HStack(spacing: 14) {
@@ -235,6 +243,7 @@ struct QuickBar: View {
             }
             Menu {
                 Button { bot.takePhoto() } label: { Label("Tirar uma foto minha", systemImage: "camera") }
+                Button { showGallery = true } label: { Label("Galeria do Looi", systemImage: "photo.on.rectangle") }
                 Button { bot.toggleFocus() } label: { Label(bot.focus == nil ? "Modo foco (Pomodoro)" : "Parar o modo foco", systemImage: "timer") }
                 Button { bot.toggleGuard() } label: { Label(bot.guardOn ? "Desligar o modo vigia" : "Modo vigia (Telegram)", systemImage: "eye") }
                 Button { bot.toggleEnglish() } label: { Label(bot.englishMode ? "Voltar para o português" : "Professor de inglês", systemImage: "character.bubble") }

@@ -23,6 +23,8 @@ enum WakeWord {
                                "lu i", "loo i", "lo i", "lu e", "lo e", "lo y"]
     /// Aceitos sozinhos quando são a primeira palavra ouvida (o iPhone às vezes "come" o "Ok").
     static let aloneAtStart = ["looi", "lui", "loui", "louie", "loi"]
+    /// Aceitos sozinhos em qualquer ponto da frase: "Looi, que horas são?".
+    static let aloneAnywhere: Set<String> = ["looi", "lui", "loui", "louie", "loi", "looy", "lowi", "luii", "lôi"]
 
     static func normalize(_ s: String) -> String {
         let folded = s.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
@@ -60,6 +62,9 @@ enum WakeWord {
         var lastWord: Int?
         if let first = tokens.first, aloneAtStart.contains(first.text) {
             lastWord = first.word
+        }
+        for t in tokens where aloneAnywhere.contains(t.text) {
+            lastWord = max(lastWord ?? -1, t.word)
         }
         var i = 0
         while i < tokens.count {
@@ -109,6 +114,15 @@ final class Listener: ObservableObject {
     var onNothing: (() -> Void)?
     var onError: ((String) -> Void)?
     var onWake: (() -> Void)?
+    /// Gravação pronta (WAV) para transcrever pela IA quando o reconhecimento da Apple não funciona.
+    var onAudio: ((Data) -> Void)?
+    /// Avisa quando o Ditado do iPhone está desligado.
+    var onDictationOff: (() -> Void)?
+    /// Pode gravar e mandar para a IA transcrever (tem chave do Gemini).
+    var fallbackAvailable = false
+    /// O iPhone está com Siri e Ditado desligados (o "Hey Looi" não funciona assim).
+    @Published private(set) var dictationOff = false
+    private let recordQueue = DispatchQueue(label: "looi.record")
 
     var wakeNames: [String] = WakeWord.looiVariants
     var contextual: [String] = ["Hey Looi", "Ei Looi", "Ok Looi", "Looi"]
@@ -126,7 +140,7 @@ final class Listener: ObservableObject {
         }
     }
 
-    private enum Purpose { case wake, command }
+    private enum Purpose { case wake, command, record }
 
     private var recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(locale: Locale(identifier: "pt-BR"))
     private let engine = AVAudioEngine()
@@ -142,17 +156,18 @@ final class Listener: ObservableObject {
     private var tapInstalled = false
     private var wakeErrors = 0
 
-    static func requestPermissions(_ done: @escaping (Bool) -> Void) {
+    /// Pede o reconhecimento de voz e o microfone. done(reconhecimento liberado, microfone liberado).
+    static func requestPermissions(_ done: @escaping (Bool, Bool) -> Void) {
         SFSpeechRecognizer.requestAuthorization { status in
-            guard status == .authorized else {
-                DispatchQueue.main.async { done(false) }
-                return
-            }
-            AVAudioSession.sharedInstance().requestRecordPermission { ok in
-                DispatchQueue.main.async { done(ok) }
+            let speech = status == .authorized
+            AVAudioSession.sharedInstance().requestRecordPermission { mic in
+                DispatchQueue.main.async { done(speech, mic) }
             }
         }
     }
+
+    /// Sem permissão de reconhecimento: só grava e manda para a IA.
+    var forceRecord = false
 
     /// Fica esperando "Ok Looi" (sem limite de tempo).
     func startWake() {
@@ -161,17 +176,35 @@ final class Listener: ObservableObject {
 
     /// Ouve um pedido agora (depois de tocar na tela).
     func start(noSpeechTimeout: TimeInterval) {
+        if (dictationOff || forceRecord) && fallbackAvailable {
+            record(noSpeechTimeout: noSpeechTimeout)
+            return
+        }
         begin(.command, noSpeechTimeout: noSpeechTimeout)
+    }
+
+    static let dictationHelp = "Ative o Ditado do iPhone: Ajustes > Geral > Teclado > Ativar Ditado."
+
+    /// Erro "Siri and Dictation are disabled".
+    static func isDictationOff(_ error: Error) -> Bool {
+        let ns = error as NSError
+        let s = ns.localizedDescription.lowercased()
+        return s.contains("dictation") || s.contains("ditado") || s.contains("siri")
+            || (ns.domain == "kAFAssistantErrorDomain" && ns.code == 1700)
     }
 
     private func begin(_ p: Purpose, noSpeechTimeout: TimeInterval) {
         stop()
         guard let recognizer = recognizer, recognizer.isAvailable else {
-            status = "Reconhecimento de voz indisponível agora (confira a internet e a Siri/Ditado)."
+            status = "Reconhecimento de voz indisponível agora (confira a internet e o Ditado do iPhone)."
             if p == .command {
-                onError?("O reconhecimento de voz não está disponível agora. Confira a internet.")
+                if fallbackAvailable {
+                    record(noSpeechTimeout: noSpeechTimeout)
+                } else {
+                    onError?("O reconhecimento de voz não está disponível agora. Confira a internet e o Ditado do iPhone.")
+                }
             } else {
-                scheduleWakeRetry(after: 5)
+                scheduleWakeRetry(after: 10)
             }
             return
         }
@@ -241,6 +274,7 @@ final class Listener: ObservableObject {
     private func handle(result: SFSpeechRecognitionResult?, error: Error?, session my: Int) {
         guard session == my else { return }
         if let r = result {
+            if dictationOff { dictationOff = false }
             let full = r.bestTranscription.formattedString
             switch purpose {
             case .wake:
@@ -273,6 +307,28 @@ final class Listener: ObservableObject {
                     }
                 }
                 if r.isFinal { finish() }
+            case .record:
+                break
+            }
+        } else if let e = error, Listener.isDictationOff(e) {
+            let wasOff = dictationOff
+            dictationOff = true
+            status = "O Ditado do iPhone está desligado, por isso o \"Hey Looi\" não funciona. " + Listener.dictationHelp
+            if !wasOff { onDictationOff?() }
+            switch purpose {
+            case .wake:
+                scheduleWakeRetry(after: 30)
+            case .command:
+                if text.isEmpty && fallbackAvailable {
+                    record(noSpeechTimeout: 7)
+                } else if text.isEmpty {
+                    stop()
+                    onError?("Não consigo te ouvir porque o Ditado do iPhone está desligado. Ative em Ajustes, Geral, Teclado, Ativar Ditado.")
+                } else {
+                    finish()
+                }
+            case .record:
+                break
             }
         } else if error != nil {
             switch purpose {
@@ -287,7 +343,61 @@ final class Listener: ObservableObject {
                 } else {
                     finish()
                 }
+            case .record:
+                break
             }
+        }
+    }
+
+    // MARK: Gravação de reserva (a IA transcreve)
+
+    /// Grava até você parar de falar e entrega o áudio em WAV (16 kHz) por onAudio.
+    func record(noSpeechTimeout: TimeInterval) {
+        stop()
+        do {
+            try AudioSessionHelper.activate()
+            let input = engine.inputNode
+            let format = input.outputFormat(forBus: 0)
+            guard format.sampleRate > 0, format.channelCount > 0 else {
+                onError?("O microfone não está disponível.")
+                return
+            }
+            session += 1
+            let my = session
+            let state = RecordState(rate: format.sampleRate, noSpeech: max(3, noSpeechTimeout))
+            let q = recordQueue
+            let tap = audioTap
+            input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, when in
+                tap?(buffer, when)
+                guard let ch = buffer.floatChannelData?[0] else { return }
+                let samples = Array(UnsafeBufferPointer(start: ch, count: Int(buffer.frameLength)))
+                q.async {
+                    guard let outcome = state.add(samples) else { return }
+                    DispatchQueue.main.async { self?.finishRecording(my, outcome) }
+                }
+            }
+            tapInstalled = true
+            engine.prepare()
+            try engine.start()
+            purpose = .record
+            fromWake = false
+            text = ""
+            partial = ""
+            isWaiting = false
+            isListening = true
+            status = "Ouvindo um pedido (pela IA, porque o Ditado está desligado)"
+        } catch {
+            stop()
+            onError?("Não consegui abrir o microfone.")
+        }
+    }
+
+    private func finishRecording(_ my: Int, _ outcome: RecordState.Outcome) {
+        guard session == my else { return }
+        stop()
+        switch outcome {
+        case .audio(let wav): onAudio?(wav)
+        case .silence: onNothing?()
         }
     }
 
@@ -630,5 +740,71 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
             self.current = nil
             self.isSpeaking = false
         }
+    }
+}
+
+/// Junta o áudio gravado e percebe quando a pessoa parou de falar (fila própria).
+final class RecordState {
+    enum Outcome {
+        case audio(Data)
+        case silence
+    }
+
+    private let rate: Double
+    private let noSpeech: Double
+    private let step: Int
+    private var pcm = Data()
+    private var started = false
+    private var silence = 0.0
+    private var total = 0.0
+    private var floor: Float = 0.01
+    private var done = false
+
+    init(rate: Double, noSpeech: Double) {
+        self.rate = rate
+        self.noSpeech = noSpeech
+        step = max(1, Int((rate / 16000).rounded()))
+    }
+
+    /// Acrescenta um pedaço de áudio. Devolve o resultado quando a gravação terminou.
+    func add(_ s: [Float]) -> Outcome? {
+        guard !done, !s.isEmpty else { return nil }
+        var sum: Float = 0
+        for v in s { sum += v * v }
+        let rms = sqrt(sum / Float(s.count))
+        let dur = Double(s.count) / rate
+        total += dur
+        let threshold = max(0.012, floor * 3.2)
+        if rms > threshold {
+            started = true
+            silence = 0
+        } else if started {
+            silence += dur
+        } else {
+            floor = floor * 0.9 + rms * 0.1
+        }
+        // Reduz para 16 kHz (média de cada grupo de amostras).
+        var i = 0
+        while i + step <= s.count {
+            var acc: Float = 0
+            for k in 0..<step { acc += s[i + k] }
+            let v = max(-1, min(1, acc / Float(step)))
+            var sample = Int16(v * 32767).littleEndian
+            withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
+            i += step
+        }
+        if started && silence >= 1.1 {
+            done = true
+            return .audio(Voice.wav(pcm, rate: Int(rate) / step))
+        }
+        if total >= 12 {
+            done = true
+            return started ? .audio(Voice.wav(pcm, rate: Int(rate) / step)) : .silence
+        }
+        if !started && total >= noSpeech {
+            done = true
+            return .silence
+        }
+        return nil
     }
 }

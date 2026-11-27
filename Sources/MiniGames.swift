@@ -31,7 +31,7 @@ enum RPSMove: CaseIterable {
         case .open: return .paper
         case .fist, .thumbsUp: return .rock
         case .scissors: return .scissors
-        case .other: return nil
+        case .ok, .other: return nil
         }
     }
 }

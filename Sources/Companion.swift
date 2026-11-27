@@ -41,7 +41,10 @@ final class Companion: ObservableObject {
     let pet = Pet()
     let sound = SoundSense()
     let home = SmartLife()
+    let gallery = Gallery()
     private let brain = Brain()
+    private var lastOKSign = Date.distantPast
+    private var warnedDictation = false
     private var homeSyncWork: DispatchWorkItem?
 
     @Published private(set) var mode: BotMode = .idle
@@ -136,6 +139,8 @@ final class Companion: ObservableObject {
         voice.onFinish = { [weak self] in self?.finishedSpeaking() }
         tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
         listener.onWake = { [weak self] in self?.wakeHeard() }
+        listener.onAudio = { [weak self] wav in self?.transcribeAndHear(wav) }
+        listener.onDictationOff = { [weak self] in self?.dictationWarning() }
         face.levelProvider = { [weak self] in self?.voice.level ?? -1 }
         tracker.onScene = { [weak self] labels in self?.sceneUpdate(labels) }
         tracker.onHand = { [weak self] h in self?.handUpdate(h) }
@@ -202,6 +207,7 @@ final class Companion: ObservableObject {
         tracker.setHands(settings.handGestures || rps != nil)
         tracker.setSmile(settings.smileMirror)
         sound.setEnabled(settings.soundReactions || guardOn)
+        listener.fallbackAvailable = !settings.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         updateTheme()
         if home.key != settings.tuyaKey {
             home.key = settings.tuyaKey
@@ -258,10 +264,15 @@ final class Companion: ObservableObject {
             done(true)
             return
         }
-        Listener.requestPermissions { [weak self] ok in
-            self?.permissionsOK = ok
-            if !ok {
-                self?.listener.status = "Sem permissão de microfone ou reconhecimento de voz. Libere em Ajustes do iPhone > Looi Livre."
+        Listener.requestPermissions { [weak self] speech, mic in
+            guard let self = self else { return }
+            self.listener.forceRecord = !speech
+            let ok = mic && (speech || self.listener.fallbackAvailable)
+            self.permissionsOK = ok
+            if !mic {
+                self.listener.status = "Sem permissão do microfone. Libere em Ajustes do iPhone > Looi Livre > Microfone."
+            } else if !speech {
+                self.listener.status = "Sem permissão de Reconhecimento de Fala: o \"Hey Looi\" não funciona. Libere em Ajustes do iPhone > Looi Livre."
             }
             done(ok)
         }
@@ -269,7 +280,7 @@ final class Companion: ObservableObject {
 
     /// Volta a esperar a frase de ativação quando o robô está parado ou dormindo.
     private func resumeWake() {
-        guard settings.wakeWord, permissionsOK, appActive,
+        guard settings.wakeWord, permissionsOK, appActive, !listener.forceRecord,
               mode == .idle || mode == .sleeping,
               !listener.isListening, !listener.isWaiting, !voice.isSpeaking else { return }
         listener.startWake()
@@ -1965,14 +1976,23 @@ extension Companion {
     }
 
     private func savePhoto(_ img: UIImage) {
+        let mine = gallery.save(img)
         let done: (Bool) -> Void = { [weak self] ok in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.petXP(2)
                 self.releaseCameraLater()
-                self.say(ok ? "Ficou ótima! Salvei a foto no app Fotos."
-                            : "Tirei a foto, mas não tenho permissão para salvar. Libere em Ajustes do iPhone > Looi Livre > Fotos.",
-                         emotion: ok ? .happy : .sad, listenAfter: false)
+                let text: String
+                if ok && mine {
+                    text = "Ficou ótima! Salvei na minha galeria e no app Fotos."
+                } else if mine {
+                    text = "Ficou ótima! Salvei na minha galeria. Para ir também para o app Fotos, libere em Ajustes do iPhone, Looi Livre, Fotos."
+                } else if ok {
+                    text = "Ficou ótima! Salvei no app Fotos."
+                } else {
+                    text = "Tirei a foto, mas não consegui salvar."
+                }
+                self.say(text, emotion: (ok || mine) ? .happy : .sad, listenAfter: false)
             }
         }
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
@@ -2048,6 +2068,13 @@ extension Companion {
             if held > 0.9 && now.timeIntervalSince(lastFist) > 20 {
                 lastFist = now
                 fistBump()
+            }
+        case .ok:
+            if held > 0.6 && mode == .idle && now.timeIntervalSince(lastOKSign) > 12 {
+                lastOKSign = now
+                face.show(.happy, for: 1.5)
+                sfx.play(.pop)
+                takePhoto(announce: false)
             }
         default:
             break
@@ -2524,6 +2551,41 @@ extension Companion {
         let on = !(d.isOn ?? false)
         home.power(d, on: on) { ok, msg in
             done(ok ? "\(d.name): \(on ? "ligado" : "desligado")." : msg)
+        }
+    }
+}
+
+// MARK: - 3.3: ouvir sem falhar
+
+extension Companion {
+    /// O Ditado do iPhone está desligado: avisa uma vez, com o caminho para ligar.
+    private func dictationWarning() {
+        guard !warnedDictation else { return }
+        warnedDictation = true
+        guard mode == .idle || mode == .sleeping else { return }
+        if mode == .sleeping { wake() }
+        let fallback = listener.fallbackAvailable
+            ? " Enquanto isso, toque na tela para falar comigo."
+            : ""
+        say("Para eu ouvir o Hey Looi, ative o Ditado do iPhone: Ajustes, Geral, Teclado, Ativar Ditado." + fallback,
+            emotion: .confused, listenAfter: false)
+    }
+
+    /// Reserva: a IA transcreve o áudio gravado e o robô segue normalmente.
+    private func transcribeAndHear(_ wav: Data) {
+        setMode(.thinking)
+        caption = "Entendendo…"
+        let model = settings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "gemini-3.5-flash-lite" : settings.geminiModel
+        brain.transcribe(key: settings.geminiKey, model: model, wav: wav, english: englishMode) { [weak self] text in
+            guard let self = self, self.mode == .thinking else { return }
+            if text.isEmpty {
+                self.conversation = false
+                self.caption = ""
+                self.setMode(.idle)
+            } else {
+                self.heard(text)
+            }
         }
     }
 }

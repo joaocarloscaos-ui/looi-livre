@@ -250,6 +250,38 @@ final class Brain {
         }.resume()
     }
 
+    // MARK: Transcrição (reserva quando o Ditado do iPhone está desligado)
+
+    func transcribe(key: String, model: String, wav: Data, english: Bool, completion: @escaping (String) -> Void) {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else {
+            completion("")
+            return
+        }
+        let lang = english ? "em inglês ou em português" : "em português do Brasil"
+        let prompt = "Transcreva exatamente o que a pessoa falou neste áudio (\(lang)). Responda somente com as palavras faladas, sem aspas, sem explicações. Se não houver fala, responda apenas: -"
+        let parts: [[String: Any]] = [
+            ["text": prompt],
+            ["inlineData": ["mimeType": "audio/wav", "data": wav.base64EncodedString()]]
+        ]
+        let body: [String: Any] = [
+            "contents": [["role": "user", "parts": parts]],
+            "generationConfig": ["temperature": 0, "maxOutputTokens": 400]
+        ]
+        let req = geminiRequest(key: k, model: model, body: body)
+        session.dataTask(with: req) { data, response, _ in
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var text = ""
+            if code == 200, let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any] {
+                text = Brain.parseGemini(json).trimmingCharacters(in: .whitespacesAndNewlines)
+                text = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”"))
+                if text == "-" || text.count < 2 { text = "" }
+            }
+            let result = text
+            DispatchQueue.main.async { completion(result) }
+        }.resume()
+    }
+
     // MARK: Interpretação da resposta
 
     static func interpret(_ raw: String) -> BrainReply {
