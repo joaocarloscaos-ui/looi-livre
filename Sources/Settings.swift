@@ -203,7 +203,9 @@ final class AppSettings: ObservableObject {
 
         geminiVoiceOn = d.object(forKey: "geminiVoiceOn") as? Bool ?? true
         geminiVoice = d.string(forKey: "geminiVoice") ?? "Puck"
-        ttsModel = d.string(forKey: "ttsModel") ?? "gemini-3.1-flash-tts-preview"
+        // Modelos antigos de voz foram desligados pelo Google: troca pelo novo.
+        let savedTTS = d.string(forKey: "ttsModel") ?? ""
+        ttsModel = (savedTTS.isEmpty || !Voice.isModern(savedTTS)) ? Voice.defaultTTSModel : savedTTS
         webSearch = d.object(forKey: "webSearch") as? Bool ?? true
         homeShortcuts = d.stringArray(forKey: "homeShortcuts") ?? []
         foodReactions = d.object(forKey: "foodReactions") as? Bool ?? true

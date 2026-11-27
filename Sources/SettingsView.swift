@@ -175,12 +175,9 @@ struct SettingsView: View {
                         Text(v.label).tag(v.name)
                     }
                 }
-                HStack {
-                    Text("Modelo de voz")
-                    TextField("gemini-3.1-flash-tts-preview", text: $s.ttsModel)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Picker("Qualidade da voz", selection: $s.ttsModel) {
+                    Text("Rápida e natural").tag("gemini-3.8-flash-lite-tts")
+                    Text("Mais caprichada (demora um pouco mais)").tag("gemini-3.8-flash-tts")
                 }
                 if s.geminiKey.isEmpty {
                     Text("A voz do Gemini usa a chave do Gemini (seção Inteligência artificial).")
@@ -203,6 +200,7 @@ struct SettingsView: View {
                 Slider(value: $s.voicePitch, in: 0.8...1.7)
             }
             Button("Testar voz") { bot.testVoice() }
+            VoiceStatus(voice: bot.voice)
         } header: {
             Text("Voz")
         } footer: {
@@ -562,6 +560,19 @@ struct SmartLifeDevices: View {
             if !result.isEmpty {
                 Text(result).font(.footnote)
             }
+        }
+    }
+}
+
+/// Mostra qual voz falou por último (Gemini ou iPhone) e o motivo de falhas.
+struct VoiceStatus: View {
+    @ObservedObject var voice: Voice
+
+    var body: some View {
+        if !voice.lastInfo.isEmpty {
+            Text("Última fala: \(voice.lastInfo)")
+                .font(.footnote)
+                .foregroundColor(voice.lastInfo.hasPrefix("Voz do Gemini") ? .green : .orange)
         }
     }
 }

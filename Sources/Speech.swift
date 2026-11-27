@@ -362,10 +362,12 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
     var useGemini = true
     var geminiKey = ""
     var geminiVoice = "Puck"
-    var ttsModel = "gemini-3.1-flash-tts-preview"
+    var ttsModel = Voice.defaultTTSModel
     /// Modo professor de inglês: fala inglês e português.
     var englishMode = false
     private(set) var lastEngine = ""
+    /// Diagnóstico: qual voz falou por último e, se falhou, por quê.
+    @Published private(set) var lastInfo = ""
 
     private let synth = AVSpeechSynthesizer()
     private var current: AVSpeechUtterance?
@@ -396,7 +398,12 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         GeminiVoice(name: "Callirrhoe", label: "Callirrhoe (tranquila)"),
         GeminiVoice(name: "Fenrir", label: "Fenrir (empolgado)"),
         GeminiVoice(name: "Charon", label: "Charon (informativo)"),
-        GeminiVoice(name: "Umbriel", label: "Umbriel (descontraído)")
+        GeminiVoice(name: "Umbriel", label: "Umbriel (descontraído)"),
+        GeminiVoice(name: "Sadachbia", label: "Sadachbia (animada)"),
+        GeminiVoice(name: "Iapetus", label: "Iapetus (clara)"),
+        GeminiVoice(name: "Despina", label: "Despina (suave)"),
+        GeminiVoice(name: "Vindemiatrix", label: "Vindemiatrix (gentil)"),
+        GeminiVoice(name: "Zubenelgenubi", label: "Zubenelgenubi (casual)")
     ]
 
     override init() {
@@ -429,12 +436,13 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         isSpeaking = true
         let key = geminiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard useGemini, !key.isEmpty else {
+            lastInfo = useGemini ? "Voz do iPhone (falta a chave do Gemini)" : "Voz do iPhone (voz do Gemini desligada)"
             speakLocal(text)
             return
         }
-        fetchGemini(text: text, key: key) { [weak self] pcm, sampleRate in
+        fetchGemini(text: text, key: key) { [weak self] audio in
             guard let self = self, self.token == my else { return }
-            if let pcm = pcm, self.play(pcm: pcm, rate: sampleRate) {
+            if let audio = audio, self.play(wavData: audio) {
                 self.lastEngine = "Gemini"
                 return
             }
@@ -460,19 +468,45 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         synth.speak(u)
     }
 
-    private func fetchGemini(text: String, key: String, done: @escaping (Data?, Int) -> Void) {
-        let model = ttsModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "gemini-3.1-flash-tts-preview" : ttsModel
+    static let defaultTTSModel = "gemini-3.8-flash-lite-tts"
+
+    /// Modelos antigos usam o formato de pedido antigo.
+    static func isModern(_ m: String) -> Bool {
+        !(m.contains("2.5") || m.contains("3.1-flash-tts") || m.contains("preview-tts"))
+    }
+
+    private var speechStyle: String {
+        englishMode
+            ? "friendly, cheerful teacher; very clear; calm pace; English with an American accent and Portuguese with a Brazilian accent"
+            : "alegre, simpático e carismático, como um robozinho de estimação; voz bem clara e natural, ritmo tranquilo, sotaque brasileiro"
+    }
+
+    private func fetchGemini(text: String, key: String, done: @escaping (Data?) -> Void) {
+        let chosen = ttsModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = chosen.isEmpty ? Voice.defaultTTSModel : chosen
+        attemptTTS(text: text, key: key, model: model, modern: Voice.isModern(model), tries: 0, done: done)
+    }
+
+    private func attemptTTS(text: String, key: String, model: String, modern: Bool, tries: Int, done: @escaping (Data?) -> Void) {
         let m = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(m):generateContent") else {
-            done(nil, 24000)
+            done(nil)
             return
         }
-        let prompt = englishMode
-            ? "Read aloud in a cheerful, friendly and very clear voice, at a calm pace. Say the English parts with an American accent and the Portuguese parts with a Brazilian accent: \(text)"
-            : "Fale em português do Brasil, com voz alegre, amigável e bem clara, num ritmo tranquilo: \(text)"
-        let speech: [String: Any] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": geminiVoice]]]
-        let config: [String: Any] = ["responseModalities": ["AUDIO"], "speechConfig": speech]
-        let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]], "generationConfig": config]
+        var part: [String: Any]
+        let voiceConfig: [String: Any]
+        if modern {
+            part = ["text": text, "speech_metadata": ["style": speechStyle]]
+            voiceConfig = ["voice": geminiVoice]
+        } else {
+            let prefix = englishMode
+                ? "Read aloud in a cheerful, friendly and very clear voice, at a calm pace. Say the English parts with an American accent and the Portuguese parts with a Brazilian accent"
+                : "Fale em português do Brasil, com voz alegre, amigável e bem clara, num ritmo tranquilo"
+            part = ["text": "\(prefix): \(text)"]
+            voiceConfig = ["prebuiltVoiceConfig": ["voiceName": geminiVoice]]
+        }
+        let config: [String: Any] = ["responseModalities": ["AUDIO"], "speechConfig": ["voiceConfig": voiceConfig]]
+        let body: [String: Any] = ["contents": [["role": "user", "parts": [part]]], "generationConfig": config]
         var r = URLRequest(url: url)
         r.httpMethod = "POST"
         r.setValue(key, forHTTPHeaderField: "x-goog-api-key")
@@ -480,37 +514,60 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
         // Textos longos (histórias, resumo do dia) demoram mais para virar áudio.
         r.timeoutInterval = min(45, 12 + Double(text.count) / 35)
-        http.dataTask(with: r) { data, response, _ in
-            var pcm: Data?
-            var rate = 24000
+        http.dataTask(with: r) { [weak self] data, response, error in
+            guard let self = self else { return }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200,
-               let d = data,
-               let json = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
-               let cands = json["candidates"] as? [[String: Any]],
-               let content = cands.first?["content"] as? [String: Any],
-               let parts = content["parts"] as? [[String: Any]] {
-                for p in parts {
-                    if let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any]),
-                       let b64 = inline["data"] as? String,
-                       let bytes = Data(base64Encoded: b64) {
-                        pcm = bytes
-                        let mime = (inline["mimeType"] as? String) ?? (inline["mime_type"] as? String) ?? ""
-                        if let range = mime.range(of: "rate=") {
-                            let digits = mime[range.upperBound...].prefix { $0.isNumber }
-                            rate = Int(digits) ?? 24000
-                        }
-                        break
-                    }
+            let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any]
+            if code == 200, let audio = Voice.extractAudio(json) {
+                DispatchQueue.main.async {
+                    self.lastInfo = "Voz do Gemini (\(model))"
+                    done(audio)
+                }
+                return
+            }
+            let msg = ((json?["error"] as? [String: Any])?["message"] as? String) ?? error?.localizedDescription ?? "sem áudio"
+            if tries < 2 {
+                if (code == 404 || msg.lowercased().contains("not found") || msg.lowercased().contains("deprecated"))
+                    && model != Voice.defaultTTSModel {
+                    self.attemptTTS(text: text, key: key, model: Voice.defaultTTSModel, modern: true, tries: tries + 1, done: done)
+                    return
+                }
+                if code == 400 {
+                    self.attemptTTS(text: text, key: key, model: model, modern: !modern, tries: tries + 1, done: done)
+                    return
                 }
             }
-            DispatchQueue.main.async { done(pcm, rate) }
+            let info = "Voz do iPhone (a do Gemini falhou: \(code == 0 ? "sem conexão" : "erro \(code)") \(msg))"
+            DispatchQueue.main.async {
+                self.lastInfo = info
+                done(nil)
+            }
         }.resume()
     }
 
-    private func play(pcm: Data, rate: Int) -> Bool {
+    /// Pega o áudio da resposta. Os modelos novos já mandam WAV; os antigos mandam PCM puro.
+    static func extractAudio(_ json: [String: Any]?) -> Data? {
+        guard let cands = json?["candidates"] as? [[String: Any]],
+              let content = cands.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]] else { return nil }
+        for p in parts {
+            guard let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any]),
+                  let b64 = inline["data"] as? String,
+                  let bytes = Data(base64Encoded: b64), !bytes.isEmpty else { continue }
+            if bytes.count > 12 && bytes.prefix(4) == Data("RIFF".utf8) { return bytes }
+            let mime = (inline["mimeType"] as? String) ?? (inline["mime_type"] as? String) ?? ""
+            var rate = 24000
+            if let range = mime.range(of: "rate=") {
+                rate = Int(mime[range.upperBound...].prefix { $0.isNumber }) ?? 24000
+            }
+            return wav(bytes, rate: rate)
+        }
+        return nil
+    }
+
+    private func play(wavData: Data) -> Bool {
         try? AudioSessionHelper.activate()
-        guard let p = try? AVAudioPlayer(data: Voice.wav(pcm, rate: rate)) else { return false }
+        guard let p = try? AVAudioPlayer(data: wavData) else { return false }
         p.delegate = self
         p.isMeteringEnabled = true
         p.prepareToPlay()
