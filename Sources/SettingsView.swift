@@ -8,6 +8,8 @@ struct SettingsView: View {
     @State private var testResult = ""
     @State private var testing = false
     @State private var newShortcut = ""
+    @State private var searchResult = ""
+    @State private var searchTesting = false
 
     private let voices = Voice.portugueseVoices()
 
@@ -86,6 +88,20 @@ struct SettingsView: View {
                 Text(testResult).font(.footnote)
             }
             Toggle("Pesquisar no Google (clima, notícias, resultados)", isOn: $s.webSearch)
+            if s.webSearch && s.provider == .gemini {
+                Button(searchTesting ? "Testando a pesquisa…" : "Testar a pesquisa no Google") {
+                    searchTesting = true
+                    searchResult = ""
+                    bot.testSearch { result in
+                        searchResult = result
+                        searchTesting = false
+                    }
+                }
+                .disabled(searchTesting || s.geminiKey.isEmpty)
+                if !searchResult.isEmpty {
+                    Text(searchResult).font(.footnote)
+                }
+            }
         } header: {
             Text("Inteligência artificial")
         } footer: {
@@ -271,7 +287,7 @@ struct SettingsView: View {
     }
 
     private var helpSection: some View {
-        Section("Como usar") {
+        Section("Como usar (versão \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"))") {
             Text("Diga \"Hey \(wakeName)\" ou toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
             Text("Diga \"explorar a mesa\", \"para\", \"acende o farol\", \"apaga o farol\" ou \"vai dormir\".")
             Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo.")

@@ -266,8 +266,12 @@ final class Companion: ObservableObject {
 
     private func askBrain(_ text: String, image: Data?) {
         let search = settings.webSearch && settings.provider == .gemini
+        var question = text
+        if search && Companion.looksCurrent(text) {
+            question += "\n(Use a pesquisa do Google para responder com informação atualizada de hoje.)"
+        }
         brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
-                  system: systemPrompt(), history: history, user: text, image: image, search: search) { [weak self] result in
+                  system: systemPrompt(), history: history, user: question, image: image, search: search) { [weak self] result in
             guard let self = self, self.mode == .thinking else { return }
             switch result {
             case .success(let reply):
@@ -321,6 +325,7 @@ final class Companion: ObservableObject {
         }
         if Companion.isGoodbye(lastUserText) { conversation = false }
         say(r.speech, emotion: emotion, listenAfter: conversation)
+        if r.searched { caption = "(pesquisei no Google) " + r.speech }
     }
 
     private func say(_ text: String, emotion: Emotion, listenAfter: Bool) {
@@ -439,6 +444,15 @@ final class Companion: ObservableObject {
     static func isGoodbye(_ t: String) -> Bool {
         let s = t.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
         return ["tchau", "ate logo", "ate mais", "so isso", "por enquanto e so", "pode parar de ouvir"].contains { s.contains($0) }
+    }
+
+    static func looksCurrent(_ t: String) -> Bool {
+        let s = t.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+        let words = ["hoje", "agora", "atual", "ultim", "noticia", "tempo", "clima", "previsao", "chuva", "temperatura",
+                     "placar", "jogo do", "resultado", "quem ganhou", "campeonato", "cotacao", "dolar", "euro", "bitcoin",
+                     "preco", "quanto custa", "lancamento", "esta semana", "este ano", "2026", "2027", "quem e o presidente",
+                     "pesquis", "google", "internet", "transito", "aberto", "horario de funcionamento"]
+        return words.contains { s.contains($0) }
     }
 
     static func looksVisual(_ t: String) -> Bool {
@@ -722,7 +736,7 @@ final class Companion: ObservableObject {
             ? "(nenhum cadastrado; se pedirem, explique que é preciso cadastrar os atalhos em Ajustes > Casa inteligente)"
             : settings.homeShortcuts.map { "\"\($0)\"" }.joined(separator: ", ")
         let searchLine = (settings.webSearch && settings.provider == .gemini)
-            ? "Você pode pesquisar no Google para responder sobre clima, notícias, resultados, preços e fatos atuais."
+            ? "Você TEM acesso à pesquisa do Google. Para qualquer pergunta sobre fatos atuais (clima, notícias, resultados, preços, cotações, eventos, quem ocupa um cargo hoje), SEMPRE pesquise antes de responder e responda com a informação encontrada. Nunca diga que não tem acesso à internet."
             : "Você não tem acesso à internet; se não souber algo atual, diga isso com bom humor."
 
         var p = """
@@ -764,6 +778,31 @@ final class Companion: ObservableObject {
             switch result {
             case .success(let r): done("Funcionou! Resposta: \(r.speech)")
             case .failure(let e): done("Não funcionou. \(e.localizedDescription)")
+            }
+        }
+    }
+
+    func testSearch(_ done: @escaping (String) -> Void) {
+        guard settings.provider == .gemini else {
+            done("A pesquisa no Google funciona com o provedor Google Gemini.")
+            return
+        }
+        Brain.lastFallbackReason = ""
+        brain.ask(provider: .gemini, key: settings.geminiKey, model: settings.currentModel,
+                  system: systemPrompt(), history: [],
+                  user: "Pesquise no Google e me diga, em uma frase, uma notícia de hoje do Brasil.",
+                  image: nil, search: true) { result in
+            switch result {
+            case .success(let r):
+                if r.searched {
+                    done("Pesquisa funcionando! \(r.speech)")
+                } else if !Brain.lastFallbackReason.isEmpty {
+                    done("A pesquisa foi recusada. \(Brain.lastFallbackReason)")
+                } else {
+                    done("A IA respondeu sem pesquisar: \(r.speech)")
+                }
+            case .failure(let e):
+                done("Não funcionou. \(e.localizedDescription)")
             }
         }
     }

@@ -16,6 +16,13 @@ struct BrainReply {
     var reminderWhen: String = ""
     var home: String = ""
     var game: String = ""
+    var searched = false
+}
+
+/// Guarda se a resposta veio de uma pesquisa no Google.
+final class SearchInfo {
+    var grounded = false
+    var queries: [String] = []
 }
 
 enum BrainError: LocalizedError {
@@ -52,6 +59,9 @@ enum BrainError: LocalizedError {
 
 /// Fala com a IA escolhida (Google Gemini ou OpenAI) usando a sua própria chave.
 final class Brain {
+    /// Motivo da última vez que a pesquisa/opções extras foram recusadas (para diagnóstico).
+    static var lastFallbackReason = ""
+
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 30
@@ -67,10 +77,15 @@ final class Brain {
             completion(.failure(BrainError.noKey))
             return
         }
+        let info = SearchInfo()
         let done: (Result<String, Error>) -> Void = { result in
             switch result {
-            case .success(let text): completion(.success(Brain.interpret(text)))
-            case .failure(let e): completion(.failure(e))
+            case .success(let text):
+                var reply = Brain.interpret(text)
+                reply.searched = info.grounded
+                completion(.success(reply))
+            case .failure(let e):
+                completion(.failure(e))
             }
         }
         switch provider {
@@ -81,8 +96,20 @@ final class Brain {
         case .gemini:
             let full = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: false, search: search))
             let minimal = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: true, search: false))
-            send(full, retry: minimal, parse: Brain.parseGemini, completion: done)
+            send(full, retry: minimal, parse: { json in
+                info.grounded = Brain.wasGrounded(json)
+                return Brain.parseGemini(json)
+            }, completion: done)
         }
+    }
+
+    /// A resposta usou a pesquisa do Google?
+    static func wasGrounded(_ json: [String: Any]) -> Bool {
+        guard let cands = json["candidates"] as? [[String: Any]], let first = cands.first,
+              let meta = first["groundingMetadata"] as? [String: Any] else { return false }
+        let queries = meta["webSearchQueries"] as? [Any] ?? []
+        let chunks = meta["groundingChunks"] as? [Any] ?? []
+        return !queries.isEmpty || !chunks.isEmpty || meta["searchEntryPoint"] != nil
     }
 
     // MARK: OpenAI (Responses API)
@@ -145,11 +172,10 @@ final class Brain {
             "contents": contents
         ]
         if !minimal {
-            let config: [String: Any] = [
-                "responseMimeType": "application/json",
-                "temperature": 0.9,
-                "maxOutputTokens": 1500
-            ]
+            // Com pesquisa, não força o modo JSON (alguns modelos não aceitam os dois juntos);
+            // o robô extrai o JSON do texto de qualquer jeito.
+            var config: [String: Any] = ["temperature": 0.9, "maxOutputTokens": 2000]
+            if !search { config["responseMimeType"] = "application/json" }
             body["generationConfig"] = config
         }
         if search {
@@ -193,8 +219,10 @@ final class Brain {
             }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any] ?? [:]
-            if code == 400, let retry = retry {
-                // Alguns modelos não aceitam as opções extras: tenta de novo no modo simples.
+            if (code == 400 || code == 403 || code == 429), let retry = retry {
+                // Alguns modelos/contas não aceitam as opções extras (ex.: pesquisa): tenta no modo simples.
+                let msg = ((json["error"] as? [String: Any])?["message"] as? String) ?? "erro \(code)"
+                Brain.lastFallbackReason = "Erro \(code): \(msg)"
                 self.send(retry, retry: nil, parse: parse, completion: completion)
                 return
             }
