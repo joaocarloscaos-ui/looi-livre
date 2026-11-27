@@ -14,6 +14,11 @@ App próprio para o robô **LOOI** (TangibleFuture), sem mensalidade. Ele roda n
 - **Visão:** pergunte "o que você está vendo?" e ele manda uma foto da câmera frontal para a IA.
 - **Vida própria:** olhares, gestos de vez em quando e dorme quando fica parado (acorda com toque ou ao ver você).
 
+## Novidades da versão 3.1
+
+- **Smart Life direto**: cole a chave grátis do Smart Life (tuya.ai) em Ajustes e fale "apaga a luz da sala", "liga o ventilador", "deixa a luz azul em 30%", "a luz da cozinha está acesa?". Sem Siri e sem Atalhos.
+- **Modo vigia sem Telegram**: com a chave do Smart Life, o aviso chega como notificação no app Smart Life.
+
 ## Novidades da versão 3.0
 
 - **Gestos da mão**: acene e ele acena de volta; joinha; palma parada faz ele parar de andar; soquinho.

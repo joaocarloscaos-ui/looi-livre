@@ -20,6 +20,12 @@ final class OnceFlag {
     }
 }
 
+/// Conta tarefas paralelas e junta os problemas (tudo na fila principal).
+final class TaskCounter {
+    var pending = 0
+    var problems: [String] = []
+}
+
 /// Junta tudo: rosto, corpo (Bluetooth), ouvido, voz, câmera e IA.
 final class Companion: ObservableObject {
     let settings: AppSettings
@@ -34,7 +40,9 @@ final class Companion: ObservableObject {
     let lists = Lists()
     let pet = Pet()
     let sound = SoundSense()
+    let home = SmartLife()
     private let brain = Brain()
+    private var homeSyncWork: DispatchWorkItem?
 
     @Published private(set) var mode: BotMode = .idle
     @Published private(set) var caption = ""
@@ -150,6 +158,9 @@ final class Companion: ObservableObject {
         refreshAgenda(force: true)
         pullLists()
         updateTheme()
+        if home.ready && Date().timeIntervalSince(home.lastSync) > 6 * 3600 {
+            home.sync()
+        }
     }
 
     func sceneActive(_ active: Bool) {
@@ -192,6 +203,15 @@ final class Companion: ObservableObject {
         tracker.setSmile(settings.smileMirror)
         sound.setEnabled(settings.soundReactions || guardOn)
         updateTheme()
+        if home.key != settings.tuyaKey {
+            home.key = settings.tuyaKey
+            homeSyncWork?.cancel()
+            if home.ready && home.devices.isEmpty {
+                let work = DispatchWorkItem { [weak self] in self?.home.sync() }
+                homeSyncWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+            }
+        }
         voice.useGemini = settings.geminiVoiceOn
         voice.geminiKey = settings.geminiKey
         voice.geminiVoice = settings.geminiVoice
@@ -354,6 +374,25 @@ final class Companion: ObservableObject {
     private static let readingHint = "\n(Leia em voz alta o texto que aparece na imagem da câmera: papel, rótulo, embalagem, tela ou livro. Se for longo, leia o mais importante e resuma o resto. Se não der para ler, peça para aproximar ou afastar e segurar firme. Nesta resposta você pode falar mais de 3 frases.)"
 
     private func continueThinking(_ text: String) {
+        if home.ready && !home.devices.isEmpty && looksHome(text) {
+            let ids = home.match(text).map { $0.id }
+            home.refreshStates(ids.isEmpty ? nil : ids, timeout: 3) { [weak self] in
+                guard let self = self, self.mode == .thinking else { return }
+                self.thinkWithEyes(text)
+            }
+            return
+        }
+        thinkWithEyes(text)
+    }
+
+    private func looksHome(_ text: String) -> Bool {
+        if !home.match(text).isEmpty { return true }
+        let s = Companion.norm(text)
+        return ["luz", "lampada", "ligad", "desligad", "acesa", "aceso", "apagad", "ventilador", "ar condicionado", "tomada",
+                "cortina", "aparelho", "casa", "liga ", "desliga", "acende", "apaga", "brilho", "abajur"].contains { s.contains($0) }
+    }
+
+    private func thinkWithEyes(_ text: String) {
         let reading = Companion.looksReading(text)
         guard reading || Companion.looksVisual(text) else {
             askBrain(text, image: nil)
@@ -474,8 +513,20 @@ final class Companion: ObservableObject {
             if !sc.isEmpty { afterSpeech = { [weak self] in self?.runHome(sc) } }
         }
         if Companion.isGoodbye(lastUserText) { conversation = false }
-        say(speech, emotion: emotion, listenAfter: conversation)
-        if r.searched { caption = "(pesquisei no Google) " + speech }
+        let searched = r.searched
+        let finalSpeech = speech
+        let finish: (String) -> Void = { [weak self] text in
+            guard let self = self else { return }
+            self.say(text, emotion: emotion, listenAfter: self.conversation)
+            if searched { self.caption = "(pesquisei no Google) " + text }
+        }
+        if !r.devices.isEmpty && home.ready {
+            runDeviceCommands(r.devices) { problems in
+                finish(problems.isEmpty ? finalSpeech : "Ops, não consegui tudo: " + problems.prefix(3).joined(separator: "; ") + ".")
+            }
+        } else {
+            finish(finalSpeech)
+        }
     }
 
     private func say(_ text: String, emotion: Emotion, listenAfter: Bool) {
@@ -523,6 +574,7 @@ final class Companion: ObservableObject {
             return true
         }
         if handleNewCommand(s) { return true }
+        if handleSmartHome(s) { return true }
         if s.contains("fica parado") || s.contains("fique parado") || s.hasPrefix("fica ai") || s.hasPrefix("fique ai")
             || s.contains("fica quieto") || s == "fica" || s == "fique" || s.contains("modo ficar") {
             setStay(true)
@@ -566,7 +618,7 @@ final class Companion: ObservableObject {
             say("Tá bom. Boa soneca pra mim!", emotion: .sleepy, listenAfter: false)
             return true
         }
-        let isLight = s.contains("luz") || s.contains("farol") || s.contains("lanterna")
+        let isLight = s.contains("farol") || s.contains("lanterna") || (s.contains("luz") && !(home.ready && home.hasLights))
         if isLight && (s.contains("acend") || s.contains("liga")) && !s.contains("desliga") {
             guard robot.isReady else { sayBodyOffline(); return true }
             robot.setLight(true)
@@ -1114,7 +1166,7 @@ final class Companion: ObservableObject {
         if let b = robot.battery { status += ", bateria do corpo \(b)%" }
         let memories = settings.memories.suffix(25).map { "- \($0)" }.joined(separator: "\n")
         let homeList = settings.homeShortcuts.isEmpty
-            ? "(nenhum cadastrado; se pedirem, explique que é preciso cadastrar os atalhos em Ajustes > Casa inteligente)"
+            ? ((home.ready && !home.devices.isEmpty) ? "(nenhum; para a casa use o campo \"dispositivos\")" : "(nenhum cadastrado; se pedirem, explique que é preciso colocar a chave do Smart Life em Ajustes > Smart Life)")
             : settings.homeShortcuts.map { "\"\($0)\"" }.joined(separator: ", ")
         let searchLine = (settings.webSearch && settings.provider == .gemini)
             ? "Você TEM acesso à pesquisa do Google. Para qualquer pergunta sobre fatos atuais (clima, notícias, resultados, preços, cotações, eventos, quem ocupa um cargo hoje), SEMPRE pesquise antes de responder e responda com a informação encontrada. Nunca diga que não tem acesso à internet."
@@ -1156,6 +1208,11 @@ final class Companion: ObservableObject {
         p += "\n- Agenda do iPhone: \(settings.useCalendar ? agenda.summary : "desligada nos ajustes")."
         p += "\n- Listas: \(lists.summary). Se perguntarem o que tem numa lista, leia os itens."
         p += "\n- Cidade da pessoa: \(settings.city). Use-a para clima e notícias locais."
+        if home.ready && !home.devices.isEmpty {
+            p += "\n- CASA INTELIGENTE (Smart Life, controle direto). Aparelhos:\n\(home.promptSummary)"
+            p += "\n- Para controlar esses aparelhos, inclua no JSON \"dispositivos\": [{\"id\": \"d1\", \"propriedades\": {\"switch_led\": true}}] (pode ter vários). Use só os códigos de \"controles\" e valores dentro da faixa. Brilho em porcentagem: converta para a faixa (50% de 10-1000 = 500). Cor de lâmpada: work_mode \"colour\" e o código de cor (ex.: colour_data_v2) como texto JSON {\"h\":0-360,\"s\":0-1000,\"v\":0-1000}; luz branca: work_mode \"white\". Se o aparelho estiver OFFLINE, diga isso e não mande comando. Se não der para saber qual aparelho, pergunte. Para dizer se algo está ligado, use os valores de \"agora\" (true = ligado)."
+            p += "\n- O campo \"luz\" é só o farol do seu corpo de robô; as luzes da casa vão em \"dispositivos\"."
+        }
         p += "\n- Se pedirem uma história, um resumo do dia ou a leitura de um texto, você pode falar mais (até 12 frases)."
         p += "\n- Você também pode: tirar foto (modo foto), modo foco/Pomodoro, modo vigia (manda foto no Telegram se alguém aparecer), professor de inglês, modo criança, resumo de bom dia e rotina de boa noite."
         if settings.petMode {
@@ -1735,9 +1792,9 @@ extension Companion {
 
     func startGuard(announce: Bool = true) {
         lastActivity = Date()
-        guard settings.telegramReady else {
+        guard settings.telegramReady || home.ready else {
             conversation = false
-            say("Para o modo vigia me avisar, configure o Telegram nos Ajustes, na parte Modo vigia.", emotion: .confused, listenAfter: false)
+            say("Para o modo vigia me avisar, coloque a chave do Smart Life ou configure o Telegram nos Ajustes.", emotion: .confused, listenAfter: false)
             return
         }
         if mode == .sleeping { wake() }
@@ -1747,10 +1804,11 @@ extension Companion {
         if !tracker.isRunning { tracker.start() }
         sound.setEnabled(true)
         if robot.isReady { robot.stop() }
-        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
-                             text: "🤖 Looi: modo vigia ligado às \(Companion.clock(Date())). Começo a vigiar em 30 segundos.")
+        guardNotify("🤖 Looi: modo vigia ligado às \(Companion.clock(Date())). Começo a vigiar em 30 segundos.")
         guard announce else { return }
-        say("Modo vigia ligado! Em 30 segundos começo a vigiar. Se alguém aparecer, te mando uma foto no Telegram.",
+        say(settings.telegramReady
+            ? "Modo vigia ligado! Em 30 segundos começo a vigiar. Se alguém aparecer, te mando uma foto no Telegram."
+            : "Modo vigia ligado! Em 30 segundos começo a vigiar. Se alguém aparecer, te aviso pelo app Smart Life.",
             emotion: .neutral, listenAfter: false)
     }
 
@@ -1763,8 +1821,7 @@ extension Companion {
         guardArmedAt = .distantFuture
         if !trackerOn && rps == nil && !cameraBorrowed { tracker.stop() }
         sound.setEnabled(settings.soundReactions)
-        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
-                             text: "🤖 Looi: modo vigia desligado às \(Companion.clock(Date())).")
+        guardNotify("🤖 Looi: modo vigia desligado às \(Companion.clock(Date())).")
         guard announce else { return }
         conversation = false
         say("Modo vigia desligado. Que bom que você voltou!", emotion: .happy, listenAfter: false)
@@ -1782,6 +1839,10 @@ extension Companion {
         let token = settings.telegramToken
         let chat = settings.telegramChat
         let time = Companion.clock(now)
+        guard settings.telegramReady else {
+            guardNotify("👀 Alguém apareceu na frente do Looi às \(time).")
+            return
+        }
         tracker.snapshotHD(maxSide: 1280) { data in
             guard let d = data else {
                 Telegram.sendMessage(token: token, chat: chat, text: "👀 Looi: alguém apareceu na frente da câmera às \(time).")
@@ -1817,8 +1878,15 @@ extension Companion {
         }
         guard let w = what else { return }
         lastGuardSound = now
-        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
-                             text: "🔊 Looi: ouvi \(w) às \(Companion.clock(now)).")
+        guardNotify("🔊 Looi: ouvi \(w) às \(Companion.clock(now)).")
+    }
+
+    private func guardNotify(_ text: String) {
+        if settings.telegramReady {
+            Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat, text: text)
+        } else if home.ready {
+            home.push("Looi - modo vigia", text)
+        }
     }
 
     func testTelegram(_ done: @escaping (String) -> Void) {
@@ -2340,5 +2408,122 @@ extension Companion {
         caption = label
         setMode(.thinking)
         askBrain(prompt, image: nil)
+    }
+}
+
+// MARK: - 3.1: Smart Life direto
+
+extension Companion {
+    /// "Liga a luz da sala", "apaga todas as luzes": resolve na hora, sem IA.
+    private func handleSmartHome(_ s: String) -> Bool {
+        guard home.ready, !home.devices.isEmpty, !englishMode else { return false }
+        let w = Set(SmartLife.words(s))
+        let off = w.contains { ["desliga", "desligar", "desligue", "apaga", "apagar", "apague"].contains($0) }
+        let on = !off && w.contains { ["liga", "ligar", "ligue", "acende", "acender", "acenda"].contains($0) }
+        guard on || off else { return false }
+        // Pedidos com cor, brilho, horário etc. ficam com a IA.
+        let complex = ["%", "cor", "azul", "vermelh", "verde", "amarel", "roxo", "rosa", "laranja", "branc", "brilho",
+                       "temperatura", "graus", "modo", "minuto", "hora", "quando", "depois", "velocidade", "metade", "fraco", "forte"]
+        if s.rangeOfCharacter(from: .decimalDigits) != nil || complex.contains(where: { s.contains($0) }) { return false }
+        if s.contains("farol") || s.contains("lanterna") { return false }
+        let found = home.match(s)
+        guard !found.isEmpty else { return false }
+        setMode(.thinking)
+        let job = TaskCounter()
+        job.pending = found.count
+        let finish: () -> Void = { [weak self] in
+            self?.homeDone(found, on: on, problems: job.problems)
+        }
+        for d in found {
+            guard d.online else {
+                job.problems.append("\(d.name) está offline")
+                job.pending -= 1
+                continue
+            }
+            home.power(d, on: on) { ok, msg in
+                if !ok { job.problems.append(msg.isEmpty ? d.name : "\(d.name): \(msg)") }
+                job.pending -= 1
+                if job.pending == 0 { finish() }
+            }
+        }
+        if job.pending == 0 { finish() }
+        return true
+    }
+
+    private func homeDone(_ devs: [SLDevice], on: Bool, problems: [String]) {
+        guard mode == .thinking else { return }
+        if problems.isEmpty {
+            let lights = devs.allSatisfy { $0.isLight }
+            let verb = lights ? (on ? "acendi" : "apaguei") : (on ? "liguei" : "desliguei")
+            let what = devs.count == 1 ? devs[0].name : "\(devs.count) \(lights ? "luzes" : "aparelhos")"
+            sfx.play(.pop)
+            petXP(1)
+            say("Pronto, \(verb) \(what).", emotion: .happy, listenAfter: conversation)
+        } else {
+            say("Não consegui: " + problems.prefix(3).joined(separator: "; ") + ".", emotion: .confused, listenAfter: false)
+        }
+    }
+
+    /// Executa os comandos que a IA mandou (campo "dispositivos").
+    private func runDeviceCommands(_ cmds: [(id: String, props: [String: Any])], _ done: @escaping ([String]) -> Void) {
+        let job = TaskCounter()
+        var jobs: [(dev: SLDevice, props: [String: Any])] = []
+        for c in cmds {
+            guard let dev = home.device(c.id) else {
+                job.problems.append("não achei o aparelho \(c.id)")
+                continue
+            }
+            guard dev.online else {
+                job.problems.append("\(dev.name) está offline")
+                continue
+            }
+            jobs.append((dev: dev, props: c.props))
+        }
+        if jobs.isEmpty {
+            done(job.problems)
+            return
+        }
+        job.pending = jobs.count
+        let step: () -> Void = {
+            job.pending -= 1
+            if job.pending == 0 { done(job.problems) }
+        }
+        for item in jobs {
+            let props = item.props
+            let go: (SLDevice) -> Void = { [weak self] d in
+                guard let self = self else { return }
+                let prep = self.home.prepare(d, props)
+                job.problems += prep.problems
+                guard !prep.values.isEmpty else {
+                    step()
+                    return
+                }
+                self.home.set(d.id, prep.values) { ok, msg in
+                    if !ok { job.problems.append("\(d.name): \(msg)") }
+                    step()
+                }
+            }
+            if item.dev.props.isEmpty {
+                let original = item.dev
+                home.loadModel(original.id) { [weak self] _ in
+                    go(self?.home.device(original.id) ?? original)
+                }
+            } else {
+                go(item.dev)
+            }
+        }
+    }
+
+    func syncSmartLife(_ done: @escaping (String) -> Void) {
+        home.key = settings.tuyaKey
+        home.sync(done)
+    }
+
+    func toggleDevice(_ id: String, _ done: @escaping (String) -> Void) {
+        guard let d = home.device(id) else { return }
+        let on = !(d.isOn ?? false)
+        home.power(d, on: on) { ok, msg in
+            done(ok ? "\(d.name): \(on ? "ligado" : "desligado")." : msg)
+        }
     }
 }

@@ -13,6 +13,7 @@ struct SettingsView: View {
     @State private var agendaStatus = ""
     @State private var telegramStatus = ""
     @State private var telegramBusy = false
+    @State private var smartStatus = ""
 
     private let voices = Voice.portugueseVoices()
 
@@ -31,6 +32,7 @@ struct SettingsView: View {
                 voiceSection
                 assistantSection
                 ListsSection(lists: bot.lists, bot: bot)
+                smartLifeSection
                 homeSection
                 RemindersSection(reminders: bot.reminders)
                 funSection
@@ -237,7 +239,7 @@ struct SettingsView: View {
             }
             Link("Abrir o app Atalhos", destination: URL(string: "shortcuts://")!)
         } header: {
-            Text("Casa inteligente")
+            Text("Atalhos do iPhone (opcional)")
         } footer: {
             Text("1) No app Atalhos do iPhone, crie um atalho para cada comando, por exemplo \"Ligar luz da sala\", usando a cena do Smart Life ou o app Casa. 2) Escreva aqui o nome exato do atalho. 3) Diga \"Hey Looi, ligar luz da sala\". O iPhone abre o Atalhos por um instante e volta sozinho.")
         }
@@ -280,6 +282,28 @@ struct SettingsView: View {
             Text("Movimento")
         } footer: {
             Text("Se o robô desconectar sozinho logo depois de conectar, troque o \"Tipo de conexão\" e toque em Conectar de novo na tela de controle.")
+        }
+    }
+
+    private var smartLifeSection: some View {
+        Section {
+            SecureField("Cole a chave do Smart Life (sk-...)", text: $s.tuyaKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button(bot.home.syncing ? "Conectando…" : "Conectar e buscar meus aparelhos") {
+                smartStatus = ""
+                bot.syncSmartLife { smartStatus = $0 }
+            }
+            .disabled(bot.home.syncing || s.tuyaKey.trimmingCharacters(in: .whitespaces).isEmpty)
+            if !smartStatus.isEmpty || !bot.home.status.isEmpty {
+                Text(smartStatus.isEmpty ? bot.home.status : smartStatus).font(.footnote)
+            }
+            SmartLifeDevices(home: bot.home, bot: bot)
+            Link("Pegar a chave grátis (tuya.ai)", destination: URL(string: "https://tuya.ai/developer")!)
+        } header: {
+            Text("Smart Life (casa inteligente)")
+        } footer: {
+            Text("1) Abra o link acima no Safari e toque em \"Get API Key\". 2) Entre com a sua conta do Smart Life. 3) Copie a chave (começa com sk-) e cole aqui. 4) Toque em Conectar. Depois é só falar: \"Hey Looi, apaga a luz da sala\", \"liga o ventilador\", \"deixa a luz do quarto azul em 30%\", \"a luz da cozinha está acesa?\". A chave fica guardada só neste iPhone; se você trocar o nome de um aparelho no Smart Life, toque em Conectar de novo.")
         }
     }
 
@@ -503,6 +527,41 @@ struct ListsSection: View {
             Text("Listas")
         } footer: {
             Text("Toque no ✓ para riscar um item. Com a opção ligada em Assistente, as listas aparecem também no app Lembretes do iPhone (\"Looi - Compras\", \"Looi - Tarefas\").")
+        }
+    }
+}
+
+/// Aparelhos do Smart Life, com botão para testar.
+struct SmartLifeDevices: View {
+    @ObservedObject var home: SmartLife
+    let bot: Companion
+    @State private var result = ""
+
+    var body: some View {
+        if !home.devices.isEmpty {
+            ForEach(home.devices) { d in
+                HStack {
+                    Circle().fill(d.online ? Color.green : Color.red).frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(d.name)
+                        Text("\(d.room.isEmpty ? "" : d.room + " · ")\(d.kindLabel)\(d.online ? "" : " · offline")")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if d.switchCode != nil {
+                        Button(d.isOn == true ? "Desligar" : "Ligar") {
+                            result = "Enviando…"
+                            bot.toggleDevice(d.id) { result = $0 }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!d.online)
+                    }
+                }
+            }
+            if !result.isEmpty {
+                Text(result).font(.footnote)
+            }
         }
     }
 }

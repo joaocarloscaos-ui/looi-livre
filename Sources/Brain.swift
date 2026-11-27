@@ -27,6 +27,8 @@ struct BrainReply {
     var listClear = false
     var alarmWhen = ""
     var modeCommand = ""
+    // 3.1: comandos para aparelhos do Smart Life
+    var devices: [(id: String, props: [String: Any])] = []
 }
 
 /// Guarda se a resposta veio de uma pesquisa no Google.
@@ -277,6 +279,12 @@ final class Brain {
                     r.listClear = flag(d["lista_limpar"])
                     r.alarmWhen = text(d["alarme_quando"])
                     r.modeCommand = text(d["modo"]).lowercased()
+                    for item in (d["dispositivos"] as? [Any]) ?? [] {
+                        guard let c = item as? [String: Any] else { continue }
+                        let id = text(c["id"] ?? c["dispositivo"] ?? c["aparelho"])
+                        let props = (c["propriedades"] as? [String: Any]) ?? (c["props"] as? [String: Any]) ?? [:]
+                        if !id.isEmpty && !props.isEmpty { r.devices.append((id: id, props: props)) }
+                    }
                     return r
                 }
             }

@@ -165,6 +165,8 @@ final class AppSettings: ObservableObject {
     @Published var focusMinutes: Double { didSet { d.set(focusMinutes, forKey: "focusMinutes") } }
     @Published var breakMinutes: Double { didSet { d.set(breakMinutes, forKey: "breakMinutes") } }
     @Published var petMode: Bool { didSet { d.set(petMode, forKey: "petMode") } }
+    /// Chave pessoal do Smart Life / Tuya (começa com sk-).
+    @Published var tuyaKey: String { didSet { Keychain.set(tuyaKey, for: "tuya") } }
 
     init() {
         let d = UserDefaults.standard
@@ -225,6 +227,7 @@ final class AppSettings: ObservableObject {
         focusMinutes = d.object(forKey: "focusMinutes") as? Double ?? 25
         breakMinutes = d.object(forKey: "breakMinutes") as? Double ?? 5
         petMode = d.object(forKey: "petMode") as? Bool ?? true
+        tuyaKey = Keychain.get("tuya")
     }
 
     var telegramReady: Bool {
