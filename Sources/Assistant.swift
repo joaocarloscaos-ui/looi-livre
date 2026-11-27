@@ -8,6 +8,10 @@ struct Reminder: Codable, Identifiable, Equatable {
     var text: String
     var date: Date
     var isTimer: Bool
+    /// Despertador (toca alarme até alguém tocar na tela).
+    var isAlarm: Bool? = nil
+
+    var alarm: Bool { isAlarm ?? false }
 }
 
 /// Guarda lembretes e timers, agenda avisos do iPhone e diz quais já venceram.
@@ -32,8 +36,8 @@ final class Reminders: ObservableObject {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
     }
 
-    func add(text: String, date: Date, isTimer: Bool) {
-        let r = Reminder(text: text, date: date, isTimer: isTimer)
+    func add(text: String, date: Date, isTimer: Bool, isAlarm: Bool = false) {
+        let r = Reminder(text: text, date: date, isTimer: isTimer, isAlarm: isAlarm ? true : nil)
         var list = items
         list.append(r)
         items = list.sorted { $0.date < $1.date }
@@ -41,7 +45,7 @@ final class Reminders: ObservableObject {
         Reminders.requestPermission()
 
         let content = UNMutableNotificationContent()
-        content.title = isTimer ? "Timer do Looi" : "Lembrete do Looi"
+        content.title = isAlarm ? "Despertador do Looi" : (isTimer ? "Timer do Looi" : "Lembrete do Looi")
         content.body = text
         content.sound = .default
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, date.timeIntervalSinceNow), repeats: false)
@@ -76,7 +80,7 @@ final class Reminders: ObservableObject {
         let f = DateFormatter()
         f.locale = Locale(identifier: "pt_BR")
         f.dateFormat = "dd/MM HH:mm"
-        return items.prefix(8).map { "\($0.isTimer ? "timer" : "lembrete") \"\($0.text)\" às \(f.string(from: $0.date))" }
+        return items.prefix(8).map { "\($0.alarm ? "despertador" : ($0.isTimer ? "timer" : "lembrete")) \"\($0.text)\" às \(f.string(from: $0.date))" }
             .joined(separator: "; ")
     }
 

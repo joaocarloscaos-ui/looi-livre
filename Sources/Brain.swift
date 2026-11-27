@@ -17,6 +17,16 @@ struct BrainReply {
     var home: String = ""
     var game: String = ""
     var searched = false
+    // 3.0
+    var eventTitle = ""
+    var eventStart = ""
+    var eventEnd = ""
+    var listName = ""
+    var listAdd: [String] = []
+    var listRemove: [String] = []
+    var listClear = false
+    var alarmWhen = ""
+    var modeCommand = ""
 }
 
 /// Guarda se a resposta veio de uma pesquisa no Google.
@@ -258,11 +268,44 @@ final class Brain {
                     r.reminderWhen = (d["lembrete_quando"] as? String) ?? ""
                     r.home = (d["casa"] as? String) ?? ""
                     r.game = ((d["jogo"] as? String) ?? "").lowercased()
+                    r.eventTitle = text(d["evento_titulo"])
+                    r.eventStart = text(d["evento_inicio"])
+                    r.eventEnd = text(d["evento_fim"])
+                    r.listName = text(d["lista"])
+                    r.listAdd = strings(d["lista_adicionar"])
+                    r.listRemove = strings(d["lista_remover"])
+                    r.listClear = flag(d["lista_limpar"])
+                    r.alarmWhen = text(d["alarme_quando"])
+                    r.modeCommand = text(d["modo"]).lowercased()
                     return r
                 }
             }
         }
         return BrainReply(speech: clean(s))
+    }
+
+    static func text(_ v: Any?) -> String {
+        if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let n = v as? NSNumber { return n.stringValue }
+        return ""
+    }
+
+    /// Aceita ["leite", "pão"] ou "leite, pão".
+    static func strings(_ v: Any?) -> [String] {
+        if let a = v as? [Any] {
+            return a.map { text($0) }.filter { !$0.isEmpty }
+        }
+        let s = text(v)
+        guard !s.isEmpty else { return [] }
+        return s.components(separatedBy: CharacterSet(charactersIn: ",;"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func flag(_ v: Any?) -> Bool {
+        if let b = v as? Bool { return b }
+        let s = text(v).lowercased()
+        return s == "true" || s == "sim" || s == "1"
     }
 
     static func number(_ v: Any?) -> Int {

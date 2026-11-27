@@ -115,9 +115,20 @@ final class Listener: ObservableObject {
 
     var worksOffline: Bool { recognizer?.supportsOnDeviceRecognition ?? false }
 
+    /// Recebe o áudio do microfone (para perceber sons do ambiente).
+    var audioTap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+
+    /// Idioma do reconhecimento: "pt-BR" ou "en-US" (modo professor de inglês).
+    var language = "pt-BR" {
+        didSet {
+            guard language != oldValue else { return }
+            recognizer = SFSpeechRecognizer(locale: Locale(identifier: language))
+        }
+    }
+
     private enum Purpose { case wake, command }
 
-    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "pt-BR"))
+    private var recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(locale: Locale(identifier: "pt-BR"))
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
@@ -179,8 +190,10 @@ final class Listener: ObservableObject {
                 if p == .command { onError?("O microfone não está disponível.") } else { scheduleWakeRetry(after: 3) }
                 return
             }
-            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            let tap = audioTap
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, when in
                 req.append(buffer)
+                tap?(buffer, when)
             }
             tapInstalled = true
             engine.prepare()
@@ -350,6 +363,8 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
     var geminiKey = ""
     var geminiVoice = "Puck"
     var ttsModel = "gemini-3.1-flash-tts-preview"
+    /// Modo professor de inglês: fala inglês e português.
+    var englishMode = false
     private(set) var lastEngine = ""
 
     private let synth = AVSpeechSynthesizer()
@@ -358,8 +373,8 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
     private var token = 0
     private let http: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 10
-        c.timeoutIntervalForResource = 15
+        c.timeoutIntervalForRequest = 12
+        c.timeoutIntervalForResource = 60
         return URLSession(configuration: c)
     }()
 
@@ -432,7 +447,8 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         lastEngine = "iPhone"
         let u = AVSpeechUtterance(string: text)
         var voice: AVSpeechSynthesisVoice?
-        if !voiceId.isEmpty { voice = AVSpeechSynthesisVoice(identifier: voiceId) }
+        if englishMode { voice = AVSpeechSynthesisVoice(language: "en-US") }
+        if voice == nil && !voiceId.isEmpty { voice = AVSpeechSynthesisVoice(identifier: voiceId) }
         if voice == nil { voice = Voice.portugueseVoices().first(where: { $0.language == "pt-BR" }) }
         if voice == nil { voice = AVSpeechSynthesisVoice(language: "pt-BR") }
         u.voice = voice
@@ -451,7 +467,9 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
             done(nil, 24000)
             return
         }
-        let prompt = "Fale em português do Brasil, com voz alegre, amigável e bem clara, num ritmo tranquilo: \(text)"
+        let prompt = englishMode
+            ? "Read aloud in a cheerful, friendly and very clear voice, at a calm pace. Say the English parts with an American accent and the Portuguese parts with a Brazilian accent: \(text)"
+            : "Fale em português do Brasil, com voz alegre, amigável e bem clara, num ritmo tranquilo: \(text)"
         let speech: [String: Any] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": geminiVoice]]]
         let config: [String: Any] = ["responseModalities": ["AUDIO"], "speechConfig": speech]
         let body: [String: Any] = ["contents": [["parts": [["text": prompt]]]], "generationConfig": config]
@@ -460,6 +478,8 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         r.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        // Textos longos (histórias, resumo do dia) demoram mais para virar áudio.
+        r.timeoutInterval = min(45, 12 + Double(text.count) / 35)
         http.dataTask(with: r) { data, response, _ in
             var pcm: Data?
             var rate = 24000

@@ -10,6 +10,9 @@ struct SettingsView: View {
     @State private var newShortcut = ""
     @State private var searchResult = ""
     @State private var searchTesting = false
+    @State private var agendaStatus = ""
+    @State private var telegramStatus = ""
+    @State private var telegramBusy = false
 
     private let voices = Voice.portugueseVoices()
 
@@ -26,8 +29,12 @@ struct SettingsView: View {
                         .font(.caption)
                 }
                 voiceSection
+                assistantSection
+                ListsSection(lists: bot.lists, bot: bot)
                 homeSection
                 RemindersSection(reminders: bot.reminders)
+                funSection
+                guardSection
                 cameraSection
                 movementSection
                 memorySection
@@ -150,6 +157,8 @@ struct SettingsView: View {
             Toggle("Falar quando eu tocar nele", isOn: $s.speakReactions)
             Toggle("Reações espontâneas (bocejar, espirrar, assobiar…)", isOn: $s.spontaneous)
             Toggle("Efeitos sonoros", isOn: $s.soundEffects)
+            Toggle("Reagir aos sons (música, palmas, risadas, cachorro, campainha…)", isOn: $s.soundReactions)
+            Toggle("Bichinho virtual (energia, felicidade e nível)", isOn: $s.petMode)
             Stepper(s.sleepMinutes == 0 ? "Nunca dormir" : "Dormir após \(Int(s.sleepMinutes)) min parado",
                     value: $s.sleepMinutes, in: 0...60, step: 1)
         }
@@ -240,6 +249,8 @@ struct SettingsView: View {
             Toggle("Inverter direção do olhar", isOn: $s.mirrorGaze)
             Toggle("Virar o corpo para me seguir", isOn: $s.followFace)
             Toggle("Reagir quando eu comer ou beber", isOn: $s.foodReactions)
+            Toggle("Entender gestos da mão (acenar, joinha, palma)", isOn: $s.handGestures)
+            Toggle("Sorrir quando eu sorrir", isOn: $s.smileMirror)
             if s.foodReactions {
                 Text("A câmera vê agora: \(bot.sceneLabels.isEmpty ? "…" : bot.sceneLabels)")
                     .font(.footnote)
@@ -248,7 +259,7 @@ struct SettingsView: View {
         } header: {
             Text("Câmera")
         } footer: {
-            Text("Se os olhos olharem para o lado errado, ligue \"Inverter\". Com a câmera ligada, você pode perguntar \"o que você está vendo?\".")
+            Text("Se os olhos olharem para o lado errado, ligue \"Inverter\". Pergunte \"o que você está vendo?\" ou mostre um papel e diga \"lê isso pra mim\". Gestos: acene (ele acena de volta), joinha, palma parada (ele para de andar) e soquinho. Os sons do ambiente só são percebidos com a ativação por voz ligada.")
         }
     }
 
@@ -269,6 +280,96 @@ struct SettingsView: View {
             Text("Movimento")
         } footer: {
             Text("Se o robô desconectar sozinho logo depois de conectar, troque o \"Tipo de conexão\" e toque em Conectar de novo na tela de controle.")
+        }
+    }
+
+    private var assistantSection: some View {
+        Section {
+            HStack {
+                Text("Sua cidade")
+                TextField("Betim, MG", text: $s.city).multilineTextAlignment(.trailing)
+            }
+            Toggle("Resumo de bom dia automático", isOn: $s.autoMorning)
+            HStack {
+                Text("Atalho da manhã")
+                TextField("Opcional", text: $s.morningShortcut).multilineTextAlignment(.trailing)
+            }
+            HStack {
+                Text("Atalho da noite")
+                TextField("Ex.: Apagar luzes", text: $s.nightShortcut).multilineTextAlignment(.trailing)
+            }
+            Toggle("Usar a Agenda do iPhone", isOn: $s.useCalendar)
+            Toggle("Listas também no app Lembretes", isOn: $s.syncLists)
+            Button("Permitir acesso à Agenda e aos Lembretes") {
+                agendaStatus = "Pedindo…"
+                bot.requestAgendaAccess { agendaStatus = $0 }
+            }
+            if !agendaStatus.isEmpty {
+                Text(agendaStatus).font(.footnote)
+            }
+            Stepper("Foco: \(Int(s.focusMinutes)) min", value: $s.focusMinutes, in: 5...90, step: 5)
+            Stepper("Pausa: \(Int(s.breakMinutes)) min", value: $s.breakMinutes, in: 1...30, step: 1)
+        } header: {
+            Text("Assistente")
+        } footer: {
+            Text("Diga \"bom dia\" para ouvir o clima, a agenda, os lembretes e uma notícia. De manhã, na primeira vez que ele te vê, faz isso sozinho. \"Boa noite\" fala da agenda de amanhã, roda o atalho da noite (ex.: apagar as luzes) e ele dorme. Peça: \"o que tenho hoje?\", \"marca dentista amanhã às 15h\", \"me acorda às 7\", \"coloca leite na lista de compras\", \"modo foco\".")
+        }
+    }
+
+    private var funSection: some View {
+        Section {
+            Picker("Enfeite do rosto", selection: $s.themeChoice) {
+                Text("Automático (pela data)").tag("auto")
+                ForEach(FaceTheme.allCases) { t in
+                    Text(t.label).tag(t.rawValue)
+                }
+            }
+            HStack {
+                Text("Seu aniversário")
+                TextField("dd/mm", text: $s.birthday)
+                    .multilineTextAlignment(.trailing)
+                    .keyboardType(.numbersAndPunctuation)
+            }
+            Toggle("Modo criança", isOn: $s.kidMode)
+        } header: {
+            Text("Diversão")
+        } footer: {
+            Text("No automático ele usa gorro de Natal em dezembro, chapéu de festa no Ano Novo e no seu aniversário, confete no Carnaval, chapéu de palha em junho e chapéu de bruxa no Halloween. O modo criança deixa a conversa mais simples e carinhosa.")
+        }
+    }
+
+    private var guardSection: some View {
+        Section {
+            SecureField("Token do seu bot do Telegram", text: $s.telegramToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            HStack {
+                Text("Chat")
+                TextField("número do chat", text: $s.telegramChat)
+                    .multilineTextAlignment(.trailing)
+                    .keyboardType(.numbersAndPunctuation)
+            }
+            Button(telegramBusy ? "Procurando…" : "Descobrir meu chat") {
+                telegramBusy = true
+                Telegram.findChat(token: s.telegramToken) { chat, msg in
+                    telegramBusy = false
+                    if let c = chat { s.telegramChat = c }
+                    telegramStatus = msg
+                }
+            }
+            .disabled(telegramBusy || s.telegramToken.isEmpty)
+            Button("Enviar mensagem de teste") {
+                telegramStatus = "Enviando…"
+                bot.testTelegram { telegramStatus = $0 }
+            }
+            .disabled(!s.telegramReady)
+            if !telegramStatus.isEmpty {
+                Text(telegramStatus).font(.footnote)
+            }
+        } header: {
+            Text("Modo vigia (Telegram)")
+        } footer: {
+            Text("1) No Telegram, abra o @BotFather, mande /newbot e siga os passos; ele te dá um token. 2) Cole o token aqui. 3) Abra o seu bot novo, toque em Iniciar e mande \"oi\". 4) Toque em \"Descobrir meu chat\". Depois diga \"Hey Looi, modo vigia\": se alguém aparecer na câmera, ele te manda uma foto; se ouvir um barulho, manda um aviso. O token fica guardado só neste iPhone.")
         }
     }
 
@@ -300,6 +401,7 @@ struct SettingsView: View {
             Text("Diga \"explorar a mesa\", \"para\", \"acende o farol\", \"apaga o farol\" ou \"vai dormir\".")
             Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo. Dois ou três toques rápidos fazem cócegas; quatro toques rápidos perto dos olhos deixam ele bravo, de olhos vermelhos.")
             Text("Com a câmera ligada, se você comer ou beber na frente dele, ele lancha ou brinda junto com você.")
+            Text("Novidades da 3.0: \"tira uma foto minha\", \"lê isso pra mim\", \"modo foco\", \"modo vigia\", \"modo inglês\", \"bom dia\", \"boa noite\", \"me acorda às 7\", \"coloca pão na lista de compras\", \"pedra, papel e tesoura\", \"jogo da memória\", \"adivinhe o número\", \"charadas\", \"conta uma história\" e \"toma energia\".")
         }
         .font(.footnote)
     }
@@ -359,6 +461,48 @@ struct RemindersSection: View {
             Text("Lembretes e timers")
         } footer: {
             Text("Com o app aberto, o robô fala o lembrete. Com o app fechado, chega um aviso no iPhone.")
+        }
+    }
+}
+
+/// Listas faladas (compras, tarefas...).
+struct ListsSection: View {
+    @ObservedObject var lists: Lists
+    let bot: Companion
+
+    var body: some View {
+        Section {
+            if lists.names.isEmpty {
+                Text("Nenhuma lista ainda. Diga: \"Hey Looi, coloca leite e pão na lista de compras\".")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(lists.names, id: \.self) { name in
+                    let items = lists.lists[name] ?? []
+                    DisclosureGroup("\(name.capitalized) (\(items.count))") {
+                        if items.isEmpty {
+                            Text("Vazia").foregroundColor(.secondary)
+                        }
+                        ForEach(items, id: \.self) { item in
+                            HStack {
+                                Text(item)
+                                Spacer()
+                                Button {
+                                    bot.removeListItem(name, item)
+                                } label: {
+                                    Image(systemName: "checkmark.circle")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        Button("Apagar a lista", role: .destructive) { lists.delete(name) }
+                    }
+                }
+            }
+        } header: {
+            Text("Listas")
+        } footer: {
+            Text("Toque no ✓ para riscar um item. Com a opção ligada em Assistente, as listas aparecem também no app Lembretes do iPhone (\"Looi - Compras\", \"Looi - Tarefas\").")
         }
     }
 }

@@ -28,6 +28,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showControl = false
     @State private var showSettings = false
+    @State private var showPet = false
 
     var body: some View {
         ZStack {
@@ -51,6 +52,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     LinkBadge(robot: bot.robot)
                     Spacer()
+                    StatusChips()
                     TimerBadge(reminders: bot.reminders)
                     Spacer()
                     Button { showControl = true } label: {
@@ -68,10 +70,10 @@ struct ContentView: View {
                 Spacer()
 
                 HStack(alignment: .bottom, spacing: 8) {
-                    QuickBar()
+                    QuickBar(showPet: $showPet)
                     CaptionBar(listener: bot.listener)
                         .frame(maxWidth: .infinity)
-                    Color.clear.frame(width: 150, height: 1)
+                    Color.clear.frame(width: 200, height: 1)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
@@ -83,6 +85,15 @@ struct ContentView: View {
                          onClose: { bot.endGame() })
                     .transition(.opacity)
             }
+            if let g = bot.rps {
+                RPSView(game: g, onClose: { bot.endMiniGames() })
+                    .transition(.opacity)
+            }
+            if let g = bot.simon {
+                SimonView(game: g, onClose: { bot.endMiniGames() })
+                    .transition(.opacity)
+            }
+            PhotoCountdownView(count: bot.photoCount, flash: bot.photoFlash)
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -109,6 +120,10 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView(bot: bot)
+                .environmentObject(settings)
+        }
+        .sheet(isPresented: $showPet) {
+            PetView(pet: bot.pet, bot: bot)
                 .environmentObject(settings)
         }
     }
@@ -187,12 +202,14 @@ struct CaptionBar: View {
     }
 }
 
-/// Botões rápidos: Explorar, Ficar e Jogos.
+/// Botões rápidos: Explorar, Ficar, Jogos, Bichinho e Mais.
 struct QuickBar: View {
     @EnvironmentObject var bot: Companion
+    @EnvironmentObject var settings: AppSettings
+    @Binding var showPet: Bool
 
     var body: some View {
-        HStack(spacing: 16) {
+        HStack(spacing: 14) {
             Button { bot.startExplore() } label: {
                 item("figure.walk", "Explorar", on: false)
             }
@@ -200,14 +217,36 @@ struct QuickBar: View {
                 item(bot.stayMode ? "hand.raised.fill" : "hand.raised", "Ficar", on: bot.stayMode)
             }
             Menu {
+                Button("Pedra, papel e tesoura ✋") { bot.startRPS() }
+                Button("Jogo da memória") { bot.startSimon() }
+                Button("Adivinhe o número") { bot.startNumberGame() }
+                Button("Charadas") { bot.startTalkGame("charadas") }
+                Button("Quiz de perguntas") { bot.startQuiz() }
+                Button("Criar uma história juntos") { bot.startTalkGame("historia") }
                 Button("Pong") { bot.startGame(.pong) }
                 Button("Chuva de estrelas") { bot.startGame(.stars) }
-                Button("Quiz de perguntas") { bot.startQuiz() }
             } label: {
                 item("gamecontroller", "Jogos", on: false)
             }
+            if settings.petMode {
+                Button { showPet = true } label: {
+                    item(bot.pet.hungry ? "battery.25" : "pawprint", "Bichinho", on: bot.pet.hungry || bot.pet.lonely)
+                }
+            }
+            Menu {
+                Button { bot.takePhoto() } label: { Label("Tirar uma foto minha", systemImage: "camera") }
+                Button { bot.toggleFocus() } label: { Label(bot.focus == nil ? "Modo foco (Pomodoro)" : "Parar o modo foco", systemImage: "timer") }
+                Button { bot.toggleGuard() } label: { Label(bot.guardOn ? "Desligar o modo vigia" : "Modo vigia (Telegram)", systemImage: "eye") }
+                Button { bot.toggleEnglish() } label: { Label(bot.englishMode ? "Voltar para o português" : "Professor de inglês", systemImage: "character.bubble") }
+                Button { bot.morningBriefing() } label: { Label("Resumo de bom dia", systemImage: "sun.max") }
+                Button { bot.goodNight() } label: { Label("Rotina de boa noite", systemImage: "moon.stars") }
+                Button { bot.startTalkGame("conto") } label: { Label("Contar uma história", systemImage: "book") }
+                Button { bot.setKidMode(!settings.kidMode) } label: { Label(settings.kidMode ? "Sair do modo criança" : "Modo criança", systemImage: "figure.and.child.holdinghands") }
+            } label: {
+                item("ellipsis.circle", "Mais", on: false)
+            }
         }
-        .frame(width: 150, alignment: .leading)
+        .frame(width: 270, alignment: .leading)
     }
 
     private func item(_ icon: String, _ label: String, on: Bool) -> some View {
@@ -230,6 +269,101 @@ struct TimerBadge: View {
                     .font(.system(size: 14, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundColor(.white.opacity(0.6))
             }
+        }
+    }
+}
+
+/// Avisos no topo: foco, vigia, inglês, criança, despertador.
+struct StatusChips: View {
+    @EnvironmentObject var bot: Companion
+    @EnvironmentObject var settings: AppSettings
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let f = bot.focus {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    chip(f.resting ? "cup.and.saucer.fill" : "brain.head.profile",
+                         (f.resting ? "Pausa " : "Foco ") + Reminders.countdown(f.ends.timeIntervalSince(context.date)),
+                         .orange)
+                }
+                .onTapGesture { bot.stopFocus() }
+            }
+            if bot.guardOn {
+                chip("eye.fill", "VIGIA", .red).onTapGesture { bot.stopGuard() }
+            }
+            if bot.englishMode {
+                chip("character.bubble.fill", "English", .blue).onTapGesture { bot.setEnglish(false) }
+            }
+            if settings.kidMode {
+                chip("figure.and.child.holdinghands", "Criança", .pink)
+            }
+            if bot.alarmRinging {
+                chip("alarm.fill", "Toque para desligar", .yellow).onTapGesture { bot.stopAlarm(byUser: true) }
+            }
+        }
+    }
+
+    private func chip(_ icon: String, _ text: String, _ color: Color) -> some View {
+        Label(text, systemImage: icon)
+            .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundColor(color.opacity(0.9))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(color.opacity(0.15)))
+    }
+}
+
+/// Painel do bichinho virtual.
+struct PetView: View {
+    @ObservedObject var pet: Pet
+    let bot: Companion
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Text("Nível")
+                        Spacer()
+                        Text("\(pet.level)").font(.title2.bold())
+                    }
+                    ProgressView(value: Double(pet.xpInLevel), total: 100) {
+                        Text("Experiência para o próximo nível: \(pet.xpInLevel)/100").font(.footnote)
+                    }
+                }
+                Section("Como ele está") {
+                    bar("Energia (fome de energia)", pet.energy, .green)
+                    bar("Felicidade", pet.happiness, .pink)
+                    Text("Humor: \(pet.moodText)").font(.footnote).foregroundColor(.secondary)
+                }
+                Section {
+                    Button("🔋 Dar energia (alimentar)") { dismiss(); bot.feedPet() }
+                    Button("💗 Fazer carinho") { dismiss(); bot.cuddlePet() }
+                    Button("✋ Brincar de pedra, papel e tesoura") { dismiss(); bot.startRPS() }
+                    Button("😴 Pôr para dormir") { dismiss(); bot.sleepNow() }
+                } footer: {
+                    Text("Ele ganha experiência quando você conversa, brinca, faz carinho, tira fotos e completa pomodoros. A energia cai com o tempo e volta quando ele dorme, carrega na base ou quando você diz \"toma energia\".")
+                }
+            }
+            .navigationTitle("Bichinho")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("OK") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func bar(_ title: String, _ value: Double, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(Int(value))%").foregroundColor(.secondary)
+            }
+            ProgressView(value: max(0, min(100, value)), total: 100).tint(color)
         }
     }
 }

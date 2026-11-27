@@ -147,6 +147,25 @@ final class AppSettings: ObservableObject {
     @Published var soundEffects: Bool { didSet { d.set(soundEffects, forKey: "soundEffects") } }
     @Published var spontaneous: Bool { didSet { d.set(spontaneous, forKey: "spontaneous") } }
 
+    // 3.0
+    @Published var city: String { didSet { d.set(city, forKey: "city") } }
+    @Published var handGestures: Bool { didSet { d.set(handGestures, forKey: "handGestures") } }
+    @Published var smileMirror: Bool { didSet { d.set(smileMirror, forKey: "smileMirror") } }
+    @Published var soundReactions: Bool { didSet { d.set(soundReactions, forKey: "soundReactions") } }
+    @Published var autoMorning: Bool { didSet { d.set(autoMorning, forKey: "autoMorning") } }
+    @Published var morningShortcut: String { didSet { d.set(morningShortcut, forKey: "morningShortcut") } }
+    @Published var nightShortcut: String { didSet { d.set(nightShortcut, forKey: "nightShortcut") } }
+    @Published var kidMode: Bool { didSet { d.set(kidMode, forKey: "kidMode") } }
+    @Published var themeChoice: String { didSet { d.set(themeChoice, forKey: "themeChoice") } }
+    @Published var birthday: String { didSet { d.set(birthday, forKey: "birthday") } }
+    @Published var useCalendar: Bool { didSet { d.set(useCalendar, forKey: "useCalendar") } }
+    @Published var syncLists: Bool { didSet { d.set(syncLists, forKey: "syncLists") } }
+    @Published var telegramToken: String { didSet { Keychain.set(telegramToken, for: "telegram") } }
+    @Published var telegramChat: String { didSet { d.set(telegramChat, forKey: "telegramChat") } }
+    @Published var focusMinutes: Double { didSet { d.set(focusMinutes, forKey: "focusMinutes") } }
+    @Published var breakMinutes: Double { didSet { d.set(breakMinutes, forKey: "breakMinutes") } }
+    @Published var petMode: Bool { didSet { d.set(petMode, forKey: "petMode") } }
+
     init() {
         let d = UserDefaults.standard
         robotName = d.string(forKey: "robotName") ?? "Looi"
@@ -188,6 +207,28 @@ final class AppSettings: ObservableObject {
         foodReactions = d.object(forKey: "foodReactions") as? Bool ?? true
         soundEffects = d.object(forKey: "soundEffects") as? Bool ?? true
         spontaneous = d.object(forKey: "spontaneous") as? Bool ?? true
+
+        city = d.string(forKey: "city") ?? "Betim, MG"
+        handGestures = d.object(forKey: "handGestures") as? Bool ?? true
+        smileMirror = d.object(forKey: "smileMirror") as? Bool ?? true
+        soundReactions = d.object(forKey: "soundReactions") as? Bool ?? true
+        autoMorning = d.object(forKey: "autoMorning") as? Bool ?? true
+        morningShortcut = d.string(forKey: "morningShortcut") ?? ""
+        nightShortcut = d.string(forKey: "nightShortcut") ?? ""
+        kidMode = d.object(forKey: "kidMode") as? Bool ?? false
+        themeChoice = d.string(forKey: "themeChoice") ?? "auto"
+        birthday = d.string(forKey: "birthday") ?? ""
+        useCalendar = d.object(forKey: "useCalendar") as? Bool ?? true
+        syncLists = d.object(forKey: "syncLists") as? Bool ?? true
+        telegramToken = Keychain.get("telegram")
+        telegramChat = d.string(forKey: "telegramChat") ?? ""
+        focusMinutes = d.object(forKey: "focusMinutes") as? Double ?? 25
+        breakMinutes = d.object(forKey: "breakMinutes") as? Double ?? 5
+        petMode = d.object(forKey: "petMode") as? Bool ?? true
+    }
+
+    var telegramReady: Bool {
+        !telegramToken.trimmingCharacters(in: .whitespaces).isEmpty && !telegramChat.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     var currentKey: String {

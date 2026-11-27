@@ -69,5 +69,15 @@
 	<string>O reconhecimento de voz transforma o que você fala em texto para o robô entender.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>A câmera frontal é usada para os olhos do robô seguirem o seu rosto e para ele ver quando você pedir.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>A agenda é usada para o robô te contar seus compromissos e marcar novos quando você pedir.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>A agenda é usada para o robô te contar seus compromissos e marcar novos quando você pedir.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Os Lembretes guardam as listas que você pede ao robô, como a lista de compras.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Os Lembretes guardam as listas que você pede ao robô, como a lista de compras.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Para salvar nas suas Fotos as fotos que o robô tira quando você pede.</string>
 </dict>
 </plist>

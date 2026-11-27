@@ -184,6 +184,10 @@ struct FaceFrame {
 final class Face {
     var color = EyeColor.ciano.rgb
     var mirror = false
+    /// Enfeite do dia (gorro de Natal, chapéu de festa...).
+    var theme: FaceTheme = .none
+    /// Escurece o rosto (de madrugada, dormindo).
+    var dim = false
     var mode: BotMode = .idle
     var speakingEmotion: Emotion = .neutral
     /// Volume real da fala (0 a 1) ou -1 quando não dá para medir.
@@ -679,6 +683,10 @@ struct FaceView: View {
             Canvas { context, size in
                 let frame = face.frame(at: timeline.date)
                 FaceRenderer.draw(frame, in: &context, size: size)
+                ThemeRenderer.draw(face.theme, time: frame.time, gazeX: frame.gaze.x, in: &context, size: size)
+                if face.dim {
+                    context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black.opacity(0.65)))
+                }
             }
         }
         .background(Color.black)

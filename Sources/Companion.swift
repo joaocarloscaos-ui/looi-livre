@@ -1,6 +1,14 @@
 import Foundation
 import Combine
 import UIKit
+import Photos
+import AVFoundation
+
+/// Modo foco (Pomodoro): concentração ou pausa, até quando.
+struct FocusState: Equatable {
+    var resting: Bool
+    var ends: Date
+}
 
 /// Garante que só uma de duas respostas concorrentes seja usada (foto da câmera ou tempo esgotado).
 final class OnceFlag {
@@ -22,6 +30,10 @@ final class Companion: ObservableObject {
     let tracker = FaceTracker()
     let reminders = Reminders()
     let sfx = SoundFX()
+    let agenda = Agenda()
+    let lists = Lists()
+    let pet = Pet()
+    let sound = SoundSense()
     private let brain = Brain()
 
     @Published private(set) var mode: BotMode = .idle
@@ -29,6 +41,14 @@ final class Companion: ObservableObject {
     @Published private(set) var activeGame: GameModel?
     @Published private(set) var stayMode = false
     @Published private(set) var sceneLabels = ""
+    @Published private(set) var focus: FocusState?
+    @Published private(set) var guardOn = false
+    @Published private(set) var englishMode = false
+    @Published private(set) var rps: RPSGame?
+    @Published private(set) var simon: SimonGame?
+    @Published private(set) var photoCount: Int?
+    @Published private(set) var photoFlash = false
+    @Published private(set) var alarmRinging = false
 
     private var history: [ChatTurn] = []
     private var conversation = false
@@ -58,6 +78,39 @@ final class Companion: ObservableObject {
     private var stickyCaption = false
     private var started = false
 
+    // 3.0
+    private var guardArmedAt = Date.distantFuture
+    private var lastGuardPhoto = Date.distantPast
+    private var lastGuardSound = Date.distantPast
+    private var smileStreak = 0
+    private var lastSmileMirror = Date.distantPast
+    private var lastSmileLine = Date.distantPast
+    private var seriousSince: Date?
+    private var lastAskOK = Date.distantPast
+    private var wrist: [(date: Date, x: CGFloat)] = []
+    private var handShape: HandShape?
+    private var handSince = Date()
+    private var lastWave = Date.distantPast
+    private var lastPalm = Date.distantPast
+    private var lastThumb = Date.distantPast
+    private var lastFist = Date.distantPast
+    private var soundHits: [SoundSense.Kind: [Date]] = [:]
+    private var soundCooldown: [SoundSense.Kind: Date] = [:]
+    private var lastSoundReaction = Date.distantPast
+    private var lastLoud = Date.distantPast
+    private var lastSpeechEnd = Date.distantPast
+    private var alarmTimer: Timer?
+    private var alarmStart = Date()
+    private var alarmBeats = 0
+    private var lastNeedy = Date()
+    private var lastMinute = Date()
+    private var lastPull = Date.distantPast
+    private var lastListsPush = Date.distantPast
+    private var numberGame: (target: Int, tries: Int)?
+    private var sleepOnReturn = false
+    private var cameraBorrowed = false
+    private var briefingPending = false
+
     init(settings: AppSettings) {
         self.settings = settings
     }
@@ -77,6 +130,12 @@ final class Companion: ObservableObject {
         listener.onWake = { [weak self] in self?.wakeHeard() }
         face.levelProvider = { [weak self] in self?.voice.level ?? -1 }
         tracker.onScene = { [weak self] labels in self?.sceneUpdate(labels) }
+        tracker.onHand = { [weak self] h in self?.handUpdate(h) }
+        tracker.onSmile = { [weak self] smiling in self?.smileUpdate(smiling) }
+        sound.onSound = { [weak self] id, conf in self?.soundHeard(id, conf) }
+        sound.onLoud = { [weak self] in self?.loudHeard() }
+        let ears = sound
+        listener.audioTap = { buffer, when in ears.feed(buffer, at: when) }
 
         applySettings()
         settings.objectWillChange
@@ -88,6 +147,9 @@ final class Companion: ObservableObject {
         robot.connect()
         idleTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.idleTick() }
         face.show(.happy, for: 2)
+        refreshAgenda(force: true)
+        pullLists()
+        updateTheme()
     }
 
     func sceneActive(_ active: Bool) {
@@ -95,11 +157,17 @@ final class Companion: ObservableObject {
         if active {
             appActive = true
             robot.connect()
-            if trackerOn { tracker.start() }
+            if trackerOn || guardOn { tracker.start() }
             lastActivity = Date()
+            refreshAgenda(force: true)
+            if sleepOnReturn {
+                sleepOnReturn = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in self?.goToSleep() }
+            }
             resumeWake()
         } else {
             appActive = false
+            stopAlarm(byUser: false, quiet: true)
             listener.stop()
             voice.stop()
             robot.stop()
@@ -120,6 +188,10 @@ final class Companion: ObservableObject {
         voice.pitch = Float(settings.voicePitch)
         sfx.enabled = settings.soundEffects
         tracker.setClassify(settings.foodReactions)
+        tracker.setHands(settings.handGestures || rps != nil)
+        tracker.setSmile(settings.smileMirror)
+        sound.setEnabled(settings.soundReactions || guardOn)
+        updateTheme()
         voice.useGemini = settings.geminiVoiceOn
         voice.geminiKey = settings.geminiKey
         voice.geminiVoice = settings.geminiVoice
@@ -141,7 +213,7 @@ final class Companion: ObservableObject {
             if trackerOn {
                 tracker.start()
             } else {
-                tracker.stop()
+                if !guardOn && rps == nil && !cameraBorrowed { tracker.stop() }
                 face.look(nil)
             }
         }
@@ -150,6 +222,7 @@ final class Companion: ObservableObject {
     private func setMode(_ m: BotMode) {
         mode = m
         face.mode = m
+        updateDim()
         if m == .idle || m == .sleeping {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self = self, self.mode == m else { return }
@@ -185,6 +258,7 @@ final class Companion: ObservableObject {
     private func wakeHeard() {
         lastActivity = Date()
         if activeGame != nil { activeGame = nil }
+        if rps != nil || simon != nil { endMiniGames() }
         if mode == .sleeping && robot.isReady { robot.play(.center) }
         conversation = true
         stickyCaption = false
@@ -198,6 +272,10 @@ final class Companion: ObservableObject {
     /// Toque na tela: começa/para de ouvir, interrompe a fala ou acorda.
     func tapFace() {
         lastActivity = Date()
+        if alarmRinging {
+            stopAlarm(byUser: true)
+            return
+        }
         switch mode {
         case .sleeping:
             wake()
@@ -222,7 +300,7 @@ final class Companion: ObservableObject {
     private var hasKey: Bool { !settings.currentKey.isEmpty }
 
     private func startListening() {
-        guard hasKey else {
+        guard hasKey || numberGame != nil else {
             conversation = false
             say("Para conversar, eu preciso de uma chave de inteligência artificial. Toque na engrenagem e cole a sua chave.",
                 emotion: .confused, listenAfter: false)
@@ -257,25 +335,55 @@ final class Companion: ObservableObject {
         lastActivity = Date()
         lastUserText = text
         caption = text
+        if numberGame != nil && handleNumberGuess(text) { return }
         if handleLocalCommand(text) { return }
         setMode(.thinking)
+        pet.cheer(2)
 
-        if trackerOn && tracker.isRunning && Companion.looksVisual(text) {
-            let once = OnceFlag()
-            tracker.snapshot { [weak self] data in
-                guard once.take() else { return }
-                self?.askBrain(text, image: data)
+        if settings.useCalendar && Companion.looksAgenda(text) && !agenda.eventsAsked {
+            agenda.requestEvents { [weak self] _ in
+                guard let self = self, self.mode == .thinking else { return }
+                self.refreshAgenda(force: true)
+                self.continueThinking(text)
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            return
+        }
+        continueThinking(text)
+    }
+
+    private static let readingHint = "\n(Leia em voz alta o texto que aparece na imagem da câmera: papel, rótulo, embalagem, tela ou livro. Se for longo, leia o mais importante e resuma o resto. Se não der para ler, peça para aproximar ou afastar e segurar firme. Nesta resposta você pode falar mais de 3 frases.)"
+
+    private func continueThinking(_ text: String) {
+        let reading = Companion.looksReading(text)
+        guard reading || Companion.looksVisual(text) else {
+            askBrain(text, image: nil)
+            return
+        }
+        withCamera { [weak self] ready in
+            guard let self = self, self.mode == .thinking else { return }
+            guard ready else {
+                self.askBrain(text, image: nil)
+                return
+            }
+            let once = OnceFlag()
+            let deliver: (Data?) -> Void = { [weak self] data in
+                guard once.take() else { return }
+                self?.askBrain(reading ? text + Companion.readingHint : text, image: data, historyText: text)
+            }
+            if reading {
+                self.tracker.snapshotHD(maxSide: 1600, deliver)
+            } else {
+                self.tracker.snapshot(deliver)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (reading ? 4 : 1.5)) { [weak self] in
                 guard once.take() else { return }
                 self?.askBrain(text, image: nil)
             }
-        } else {
-            askBrain(text, image: nil)
+            self.releaseCameraLater()
         }
     }
 
-    private func askBrain(_ text: String, image: Data?) {
+    private func askBrain(_ text: String, image: Data?, historyText: String? = nil) {
         let search = settings.webSearch && settings.provider == .gemini
         var question = text
         if search && Companion.looksCurrent(text) {
@@ -286,13 +394,14 @@ final class Companion: ObservableObject {
             guard let self = self, self.mode == .thinking else { return }
             switch result {
             case .success(let reply):
-                self.history.append(ChatTurn(fromUser: true, text: text))
+                self.history.append(ChatTurn(fromUser: true, text: historyText ?? text))
                 self.history.append(ChatTurn(fromUser: false, text: reply.speech))
                 self.trimHistory()
                 if !reply.remember.isEmpty { self.settings.addMemory(reply.remember) }
                 self.respond(reply)
             case .failure(let error):
                 let spoken = (error as? BrainError)?.spoken ?? "Ops, não consegui pensar agora."
+                self.briefingPending = false
                 self.conversation = false
                 self.say(spoken, emotion: .confused, listenAfter: false)
                 self.caption = error.localizedDescription
@@ -307,7 +416,25 @@ final class Companion: ObservableObject {
     }
 
     private func respond(_ r: BrainReply) {
+        var speech = r.speech
         let emotion = Emotion.from(portuguese: r.emotion)
+        if settings.petMode && pet.gain(2) {
+            speech += " Ah, e eu subi para o nível \(pet.level)!"
+            sfx.play(.levelUp, after: 0.2)
+        }
+        if !r.eventTitle.isEmpty, let start = Reminders.parseDate(r.eventStart) {
+            agenda.addEvent(title: r.eventTitle, start: start, end: Reminders.parseDate(r.eventEnd)) { [weak self] ok in
+                guard let self = self, !ok else { return }
+                self.caption = "Não consegui salvar na agenda. Libere em Ajustes do iPhone > Looi Livre > Calendários."
+                self.stickyCaption = true
+            }
+        }
+        if !r.listAdd.isEmpty || !r.listRemove.isEmpty || r.listClear {
+            applyListChange(name: r.listName, add: r.listAdd, remove: r.listRemove, clear: r.listClear)
+        }
+        if let when = Reminders.parseDate(r.alarmWhen), when > Date() {
+            reminders.add(text: "Hora de acordar!", date: when, isTimer: false, isAlarm: true)
+        }
         if settings.allowMovement, let g = LooiGesture.from(action: r.action) {
             if g == .explore { stayMode = false }
             if !stayMode || !g.movesBase { robot.play(g) }
@@ -325,18 +452,30 @@ final class Companion: ObservableObject {
         let gameKind: GameKind? = r.game.contains("pong") ? .pong : (r.game.contains("estrela") ? .stars : nil)
         if let kind = gameKind {
             afterSpeech = { [weak self] in self?.startGame(kind) }
-        } else if r.game == "quiz" {
+        } else if r.game == "ppt" || r.game.contains("pedra") {
+            afterSpeech = { [weak self] in self?.startRPS() }
+        } else if r.game.contains("memoria") || r.game.contains("genius") {
+            afterSpeech = { [weak self] in self?.startSimon() }
+        } else if r.game.contains("numero") {
+            afterSpeech = { [weak self] in self?.startNumberGame() }
+        } else if r.game == "quiz" || r.game.contains("charada") || r.game.contains("historia") {
             conversation = true
         }
+        applyModeCommand(r.modeCommand)
         let light = r.light.folding(options: .diacriticInsensitive, locale: nil)
         if light.hasPrefix("lig") || light.hasPrefix("acend") {
             robot.setLight(true)
         } else if light.hasPrefix("deslig") || light.hasPrefix("apag") {
             robot.setLight(false)
         }
+        if briefingPending {
+            briefingPending = false
+            let sc = settings.morningShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sc.isEmpty { afterSpeech = { [weak self] in self?.runHome(sc) } }
+        }
         if Companion.isGoodbye(lastUserText) { conversation = false }
-        say(r.speech, emotion: emotion, listenAfter: conversation)
-        if r.searched { caption = "(pesquisei no Google) " + r.speech }
+        say(speech, emotion: emotion, listenAfter: conversation)
+        if r.searched { caption = "(pesquisei no Google) " + speech }
     }
 
     private func say(_ text: String, emotion: Emotion, listenAfter: Bool) {
@@ -351,8 +490,11 @@ final class Companion: ObservableObject {
     private func finishedSpeaking() {
         guard mode == .speaking else { return }
         lastActivity = Date()
+        lastSpeechEnd = Date()
         if let action = afterSpeech {
             afterSpeech = nil
+            if !stickyCaption { caption = "" }
+            setMode(.idle)
             action()
             return
         }
@@ -380,6 +522,7 @@ final class Companion: ObservableObject {
             say("Pode deixar!", emotion: .happy, listenAfter: false)
             return true
         }
+        if handleNewCommand(s) { return true }
         if s.contains("fica parado") || s.contains("fique parado") || s.hasPrefix("fica ai") || s.hasPrefix("fique ai")
             || s.contains("fica quieto") || s == "fica" || s == "fique" || s.contains("modo ficar") {
             setStay(true)
@@ -454,7 +597,7 @@ final class Companion: ObservableObject {
 
     static func isGoodbye(_ t: String) -> Bool {
         let s = t.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
-        return ["tchau", "ate logo", "ate mais", "so isso", "por enquanto e so", "pode parar de ouvir"].contains { s.contains($0) }
+        return ["tchau", "ate logo", "ate mais", "so isso", "por enquanto e so", "pode parar de ouvir", "goodbye", "bye bye", "see you"].contains { s.contains($0) }
     }
 
     static func looksCurrent(_ t: String) -> Bool {
@@ -496,11 +639,18 @@ final class Companion: ObservableObject {
     private func idleTick() {
         let now = Date()
         checkReminders()
-        guard mode == .idle, activeGame == nil else { return }
-        if settings.sleepMinutes > 0 && now.timeIntervalSince(lastActivity) > settings.sleepMinutes * 60 {
+        focusTick(now)
+        if now.timeIntervalSince(lastMinute) >= 60 {
+            lastMinute = now
+            minuteTick(now)
+        }
+        guard mode == .idle, activeGame == nil, rps == nil, simon == nil, !alarmRinging, photoCount == nil else { return }
+        if settings.sleepMinutes > 0 && now.timeIntervalSince(lastActivity) > settings.sleepMinutes * 60
+            && !guardOn && focus == nil && numberGame == nil {
             goToSleep()
             return
         }
+        if quiet { return }
         if now >= nextIdleMove {
             nextIdleMove = now.addingTimeInterval(Double.random(in: 30...80))
             let canMove = settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady
@@ -627,7 +777,7 @@ final class Companion: ObservableObject {
     private func sceneUpdate(_ labels: [(String, Float)]) {
         sceneLabels = labels.prefix(4).map { "\($0.0) \(Int($0.1 * 100))%" }.joined(separator: ", ")
         let now = Date()
-        guard settings.foodReactions, mode == .idle, activeGame == nil, !face.isActing,
+        guard settings.foodReactions, mode == .idle, activeGame == nil, rps == nil, simon == nil, !quiet, !face.isActing,
               now.timeIntervalSince(lastFaceSeen) < 3 else { return }
         drinkHits = drinkHits.filter { now.timeIntervalSince($0) < 6 }
         foodHits = foodHits.filter { now.timeIntervalSince($0) < 6 }
@@ -650,6 +800,10 @@ final class Companion: ObservableObject {
 
     /// Toques no rosto: 1 toque = conversar; 2-3 = cócegas; 4 seguidos perto dos olhos = fica bravo.
     func tap(at point: CGPoint, in size: CGSize) {
+        if alarmRinging {
+            stopAlarm(byUser: true)
+            return
+        }
         let now = Date()
         let near = Companion.isNearEyes(point, size)
         taps = taps.filter { now.timeIntervalSince($0.date) < 1.6 } + [(date: now, near: near)]
@@ -686,6 +840,8 @@ final class Companion: ObservableObject {
 
     private func tickled() {
         lastActivity = Date()
+        pet.cheer(3)
+        petXP(1)
         if mode == .sleeping { wake() }
         face.play(.giggle)
         sfx.play(.giggle)
@@ -714,20 +870,31 @@ final class Companion: ObservableObject {
                 faceVisible = false
                 face.look(nil)
             }
+            if now.timeIntervalSince(lastFaceSeen) > 60 { seriousSince = nil }
             return
         }
         let returning = now.timeIntervalSince(lastFaceSeen) > 90
         lastFaceSeen = now
         faceVisible = true
         face.look(p)
+        if guardOn {
+            guardSawFace()
+            return
+        }
         if let g = activeGame {
             g.setFace(settings.mirrorGaze ? -p.x : p.x)
             return
         }
+        if rps != nil || simon != nil || alarmRinging { return }
 
         if returning {
             if mode == .sleeping { wake() }
-            if mode == .idle && settings.speakReactions && now.timeIntervalSince(lastGreeting) > 600 {
+            if mode == .idle && shouldAutoMorning(now) {
+                morningBriefing()
+                return
+            }
+            if mode == .idle && birthdayGreeting(now) { return }
+            if mode == .idle && !quiet && settings.speakReactions && now.timeIntervalSince(lastGreeting) > 600 {
                 lastGreeting = now
                 let name = settings.userName.trimmingCharacters(in: .whitespaces)
                 let line = name.isEmpty ? "Oi! Que bom te ver." : "Oi, \(name)! Que bom te ver."
@@ -737,7 +904,7 @@ final class Companion: ObservableObject {
             }
         }
 
-        if settings.followFace && settings.allowMovement && !stayMode && !robot.isExploring && robot.isReady && mode != .sleeping
+        if settings.followFace && settings.allowMovement && !stayMode && !quiet && !robot.isExploring && robot.isReady && mode != .sleeping
             && now.timeIntervalSince(lastFollow) > 0.7 {
             let x = settings.mirrorGaze ? -p.x : p.x
             if abs(x) > 0.35 {
@@ -759,6 +926,8 @@ final class Companion: ObservableObject {
             face.show(.confused, for: 2)
         case .touchLeft, .touchRight:
             lastActivity = Date()
+            pet.cheer(4)
+            petXP(1)
             if mode == .sleeping { wake(); return }
             face.show(Bool.random() ? .love : .laugh, for: 2.5)
             if settings.allowMovement { robot.play(.wiggle) }
@@ -790,7 +959,7 @@ final class Companion: ObservableObject {
 
     private func react(_ lines: [String]) {
         let now = Date()
-        guard settings.speakReactions, mode == .idle, now.timeIntervalSince(lastReaction) > 4,
+        guard settings.speakReactions, mode == .idle, !quiet, now.timeIntervalSince(lastReaction) > 4,
               let line = lines.randomElement() else { return }
         lastReaction = now
         say(line, emotion: face.currentEmotion, listenAfter: false)
@@ -831,6 +1000,8 @@ final class Companion: ObservableObject {
 
     func startGame(_ kind: GameKind) {
         lastActivity = Date()
+        if rps != nil || simon != nil { endMiniGames() }
+        numberGame = nil
         listener.stop()
         voice.stop()
         robot.stop()
@@ -873,6 +1044,7 @@ final class Companion: ObservableObject {
                 text = "Fim de jogo! Você pegou \(score) estrelas!"
             }
             if robot.isReady && settings.allowMovement && !stayMode { robot.play(won ? .dance : .wiggle) }
+            petXP(5)
             say(text, emotion: won ? .happy : .laugh, listenAfter: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
                 guard let self = self, self.activeGame?.finished == true else { return }
@@ -907,6 +1079,10 @@ final class Companion: ObservableObject {
     private func checkReminders() {
         guard mode == .idle || mode == .listening || mode == .sleeping else { return }
         guard let r = reminders.popDue() else { return }
+        if r.alarm {
+            startAlarm()
+            return
+        }
         if activeGame != nil { activeGame = nil }
         if mode == .sleeping { wake() }
         listener.stop()
@@ -951,10 +1127,13 @@ final class Companion: ObservableObject {
         if !user.isEmpty { p += "\nA pessoa com quem você conversa se chama \(user)." }
         p += "\nAgora é \(df.string(from: Date())). Estado: \(status)."
         if !memories.isEmpty { p += "\nCoisas que você lembra sobre a pessoa:\n\(memories)" }
+        let languageRule = englishMode
+            ? "Você está no MODO PROFESSOR DE INGLÊS (veja as regras no fim). Sem emojis, sem markdown, sem listas."
+            : "Fale sempre em português do Brasil, de forma natural e curta (1 a 3 frases), como numa conversa falada. Sem emojis, sem markdown, sem listas."
         p += """
 
         REGRAS:
-        - Fale sempre em português do Brasil, de forma natural e curta (1 a 3 frases), como numa conversa falada. Sem emojis, sem markdown, sem listas.
+        - \(languageRule)
         - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "memoria": "", "timer_segundos": 0, "lembrete_texto": "", "lembrete_quando": "", "casa": "", "jogo": ""}
         - emocao: neutro, feliz, rindo, triste, bravo, surpreso, assustado, sonolento, pensativo, apaixonado, curioso, confuso ou irritado.
         - acao: nenhuma, explorar (andar sozinho pela mesa por uns 45 segundos), sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
@@ -964,7 +1143,9 @@ final class Companion: ObservableObject {
         - timer_segundos: se a pessoa pedir um timer ou cronômetro, a duração em segundos; senão 0.
         - lembrete_texto e lembrete_quando: se a pessoa pedir para ser lembrada de algo, o texto curto do lembrete e a data e hora no formato AAAA-MM-DDTHH:MM:SS (horário local); senão "". Se ela não disser o horário, pergunte.
         - casa: para controlar a casa inteligente, o nome EXATO de um destes atalhos: \(homeList). Senão "".
-        - jogo: "pong", "estrelas" ou "quiz" se a pessoa pedir para jogar; senão "".
+        - jogo: "pong", "estrelas", "quiz", "ppt" (pedra, papel e tesoura com a mão na câmera), "memoria" (jogo da memória de cores), "numero" (adivinhe o número), "charadas" ou "historia" (criar uma história juntos) se a pessoa pedir para jogar; senão "".
+        - Campos opcionais do JSON (inclua só quando precisar): "evento_titulo", "evento_inicio" e "evento_fim" para criar um compromisso na agenda do iPhone (datas AAAA-MM-DDTHH:MM:SS; sem fim = 1 hora); "lista" (nome da lista, ex.: "compras" ou "tarefas"), "lista_adicionar" e "lista_remover" (listas de itens) e "lista_limpar" (true para esvaziar); "alarme_quando" para o despertador (AAAA-MM-DDTHH:MM:SS); "modo": "ingles", "sair_ingles", "foco", "parar_foco", "vigia", "parar_vigia", "crianca", "sair_crianca", "foto", "bom_dia" ou "boa_noite".
+        - Despertador: se a pessoa pedir para ser acordada num horário, use "alarme_quando" (você toca um alarme, dança e acende o farol).
         - Se vier uma imagem, ela é o que a sua câmera frontal está vendo agora.
         - \(searchLine)
         - Lembretes e timers ativos: \(reminders.summary).
@@ -972,6 +1153,24 @@ final class Companion: ObservableObject {
         - Você é um assistente de verdade: ajuda com lembretes, timers, dúvidas, ideias, jogos e a casa inteligente.
         """
         if !settings.allowMovement { p += "\n- O movimento está desligado: use sempre acao \"nenhuma\"." }
+        p += "\n- Agenda do iPhone: \(settings.useCalendar ? agenda.summary : "desligada nos ajustes")."
+        p += "\n- Listas: \(lists.summary). Se perguntarem o que tem numa lista, leia os itens."
+        p += "\n- Cidade da pessoa: \(settings.city). Use-a para clima e notícias locais."
+        p += "\n- Se pedirem uma história, um resumo do dia ou a leitura de um texto, você pode falar mais (até 12 frases)."
+        p += "\n- Você também pode: tirar foto (modo foto), modo foco/Pomodoro, modo vigia (manda foto no Telegram se alguém aparecer), professor de inglês, modo criança, resumo de bom dia e rotina de boa noite."
+        if settings.petMode {
+            p += "\n- Você também é um bichinho virtual: \(pet.summary). Se estiver com fome de energia ou carente, comente isso de vez em quando, com graça (a pessoa pode dizer \"toma energia\" para te alimentar)."
+        }
+        if let f = focus, !f.resting {
+            p += "\n- A pessoa está no modo foco (Pomodoro): responda bem curto e incentive a concentração."
+        }
+        if guardOn { p += "\n- O modo vigia está ligado." }
+        if settings.kidMode {
+            p += "\n- MODO CRIANÇA: você está conversando com uma criança. Use palavras simples, seja carinhoso, educativo e paciente, incentive a curiosidade e nunca fale de assuntos impróprios, assustadores ou violentos."
+        }
+        if englishMode {
+            p += "\n- MODO PROFESSOR DE INGLÊS: você é um professor de inglês simpático e paciente. Converse em inglês simples (nível intermediário), com frases curtas e claras. A pessoa vai falar em inglês: se ela errar algo, corrija com gentileza mostrando a forma correta e explique rapidinho. Faça uma pergunta para continuar a conversa. No FINAL de toda fala, traduza tudo o que você disse para o português do Brasil, começando com \"Tradução:\". Neste modo a fala pode ter até 8 frases. Se a pessoa pedir para sair do inglês, use modo \"sair_ingles\"."
+        }
         return p
     }
 
@@ -1016,5 +1215,1130 @@ final class Companion: ObservableObject {
         guard mode == .idle || mode == .speaking else { return }
         let name = settings.robotName.isEmpty ? "Looi" : settings.robotName
         say("Oi! Eu sou o \(name). Essa é a minha voz.", emotion: .happy, listenAfter: false)
+    }
+}
+
+// MARK: - Versão 3.0: mais inteligente, interativo e prático
+
+extension Companion {
+    /// Momentos em que ele fica quietinho (foco, vigia, despertador).
+    private var quiet: Bool {
+        (focus.map { !$0.resting } ?? false) || guardOn || alarmRinging
+    }
+
+    private var canMove: Bool {
+        settings.allowMovement && !stayMode && !robot.isExploring && robot.isReady
+    }
+
+    private var userNameSuffix: String {
+        let n = settings.userName.trimmingCharacters(in: .whitespaces)
+        return n.isEmpty ? "" : ", \(n)"
+    }
+
+    static func dayKey(_ d: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: d)
+    }
+
+    static func clock(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "pt_BR")
+        f.dateFormat = "HH:mm"
+        return f.string(from: d)
+    }
+
+    static func norm(_ t: String) -> String {
+        t.lowercased()
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+            .trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+    }
+
+    // MARK: Comandos de voz novos (sem IA)
+
+    private func handleNewCommand(_ s: String) -> Bool {
+        func has(_ words: [String]) -> Bool { words.contains { s.contains($0) } }
+        let stopWords = ["desliga", "para ", "parar", "pare", "sair", "sai do", "cancela", "encerra", "chega", "termina"]
+
+        // Despertador
+        if alarmRinging && has(["alarme", "despertador", "acordei", "ja acordei"]) {
+            stopAlarm(byUser: true)
+            return true
+        }
+        // Modo foco
+        if has(["foco", "pomodoro"]) && has(stopWords) {
+            stopFocus()
+            return true
+        }
+        if has(["modo foco", "pomodoro", "quero focar", "hora de focar", "me ajuda a focar", "preciso focar"]) {
+            startFocus()
+            return true
+        }
+        // Modo vigia
+        if has(["vigia", "vigiar", "modo guarda"]) && has(stopWords + ["voltei", "cheguei"]) {
+            stopGuard()
+            return true
+        }
+        if has(["modo vigia", "vigia a casa", "vigiar a casa", "fica de vigia", "fique de vigia", "modo guarda", "vigia pra mim", "vigiar pra mim"]) {
+            startGuard()
+            return true
+        }
+        // Professor de inglês
+        if has(["sair do ingles", "modo portugues", "voltar pro portugues", "voltar para o portugues", "fala portugues",
+                "stop english", "back to portuguese", "speak portuguese", "end the lesson", "chega de ingles"]) {
+            setEnglish(false)
+            return true
+        }
+        if has(["modo ingles", "aula de ingles", "praticar ingles", "professor de ingles", "treinar ingles",
+                "english mode", "conversar em ingles", "falar em ingles", "practice english"]) {
+            setEnglish(true)
+            return true
+        }
+        // Modo criança
+        if has(["modo crianca", "modo infantil"]) {
+            setKidMode(!has(["sair", "desliga", "tira", "desativa"]))
+            return true
+        }
+        // Foto
+        if has(["tira uma foto", "tire uma foto", "tirar uma foto", "foto minha", "selfie", "bate uma foto", "me fotografa", "tira foto"]) {
+            takePhoto()
+            return true
+        }
+        // Bom dia / boa noite
+        if s == "bom dia" || (s.hasPrefix("bom dia") && s.count <= 22) || has(["resumo do dia", "briefing", "meu dia hoje"]) {
+            morningBriefing()
+            return true
+        }
+        if s == "boa noite" || (s.hasPrefix("boa noite") && s.count <= 24) || has(["vou dormir", "hora de dormir"]) {
+            goodNight()
+            return true
+        }
+        // Jogos
+        if has(["pedra papel", "pedra, papel", "jokenpo", "jo ken po"]) {
+            startRPS()
+            return true
+        }
+        if has(["jogo da memoria", "genius", "simon", "jogo das cores"]) {
+            startSimon()
+            return true
+        }
+        if s.contains("adivinh") && s.contains("numero") {
+            startNumberGame()
+            return true
+        }
+        if s.contains("charada") {
+            startTalkGame("charadas")
+            return true
+        }
+        if has(["historia juntos", "criar uma historia", "inventar uma historia"]) {
+            startTalkGame("historia")
+            return true
+        }
+        if has(["conta uma historia", "conte uma historia", "contar uma historia", "historinha", "conta uma historinha"]) {
+            startTalkGame("conto")
+            return true
+        }
+        // Bichinho
+        if s == "come" || has(["toma energia", "tome energia", "toma um lanche", "comer energia", "te alimentar", "hora de comer energia", "lanchinho pra voce"]) {
+            feedPet()
+            return true
+        }
+        return false
+    }
+
+    /// Comando de modo vindo da IA (campo "modo").
+    private func applyModeCommand(_ m: String) {
+        let c = Companion.norm(m)
+        guard !c.isEmpty, c != "nenhum" else { return }
+        switch c {
+        case "ingles": setEnglish(true, announce: false)
+        case "sair_ingles": setEnglish(false, announce: false)
+        case "foco": afterSpeech = { [weak self] in self?.startFocus(announce: false) }
+        case "parar_foco": focus = nil
+        case "vigia": afterSpeech = { [weak self] in self?.startGuard(announce: false) }
+        case "parar_vigia": stopGuard(announce: false)
+        case "crianca": settings.kidMode = true
+        case "sair_crianca": settings.kidMode = false
+        case "foto": afterSpeech = { [weak self] in self?.takePhoto(announce: false) }
+        case "bom_dia": afterSpeech = { [weak self] in self?.morningBriefing() }
+        case "boa_noite": afterSpeech = { [weak self] in self?.goodNight() }
+        default: break
+        }
+    }
+
+    static func looksAgenda(_ t: String) -> Bool {
+        let s = norm(t)
+        return ["agenda", "compromisso", "reuniao", "evento", "calendario", "o que tenho", "tenho algo", "marca ", "marcar", "agendar", "agende"]
+            .contains { s.contains($0) }
+    }
+
+    static func looksReading(_ t: String) -> Bool {
+        let s = norm(t)
+        return ["le isso", "leia", "le pra mim", "le para mim", "o que esta escrito", "o que ta escrito", "le o que", "ler isso",
+                "ler o", "rotulo", "le esse", "le essa", "ler esse", "ler essa", "le o papel", "read this", "what does it say"]
+            .contains { s.contains($0) }
+    }
+
+    // MARK: Câmera emprestada
+
+    private func withCamera(_ done: @escaping (Bool) -> Void) {
+        if tracker.isRunning {
+            done(true)
+            return
+        }
+        cameraBorrowed = true
+        tracker.start()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            done(self?.tracker.isRunning ?? false)
+        }
+    }
+
+    private func releaseCameraLater() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self = self, self.cameraBorrowed else { return }
+            self.cameraBorrowed = false
+            if !self.trackerOn && !self.guardOn && self.rps == nil && self.photoCount == nil { self.tracker.stop() }
+        }
+    }
+
+    // MARK: Relógio de minuto (bichinho, agenda, tema)
+
+    private func minuteTick(_ now: Date) {
+        if settings.petMode {
+            pet.tick(awake: mode != .sleeping, charging: robot.charging)
+            petNeeds(now)
+        }
+        updateTheme()
+        updateDim()
+        refreshAgenda(force: false)
+        if now.timeIntervalSince(lastPull) > 600 {
+            lastPull = now
+            pullLists()
+        }
+    }
+
+    private func updateTheme() {
+        face.theme = FaceTheme.current(choice: settings.themeChoice, birthday: settings.birthday)
+    }
+
+    private func updateDim() {
+        let h = Calendar.current.component(.hour, from: Date())
+        face.dim = mode == .sleeping && (h >= 22 || h < 6)
+    }
+
+    private func petXP(_ n: Int) {
+        guard settings.petMode, pet.gain(n) else { return }
+        sfx.play(.levelUp)
+        face.show(.love, for: 2.5)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self = self else { return }
+            self.react(["Oba! Subi para o nível \(self.pet.level)!", "Nível \(self.pet.level)! Tô ficando mais esperto!"])
+        }
+    }
+
+    private func petNeeds(_ now: Date) {
+        guard mode == .idle, !quiet, activeGame == nil, rps == nil, simon == nil,
+              now.timeIntervalSince(lastNeedy) > 30 * 60 else { return }
+        if pet.hungry {
+            lastNeedy = now
+            face.show(.sad, for: 3)
+            react(["Tô com fome de energia... me dá um lanchinho? É só dizer: toma energia.", "Minha energia tá baixinha. Me alimenta?"])
+        } else if pet.lonely {
+            lastNeedy = now
+            face.show(.sad, for: 3)
+            react(["Tô carente... faz um carinho em mim?", "Brinca comigo um pouquinho?"])
+        }
+    }
+
+    func feedPet() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        pet.feed()
+        face.play(.eat, symbol: "bolt.fill")
+        for d in [1.5, 2.3, 3.1] { sfx.play(.chew, after: d) }
+        if canMove { robot.play(.nod) }
+        petXP(3)
+        say(["Nham nham! Energia recarregada, obrigado!", "Hum, que energia gostosa! Valeu!"].randomElement() ?? "Nham nham!",
+            emotion: .happy, listenAfter: false)
+    }
+
+    func cuddlePet() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        pet.cheer(15)
+        face.show(.love, for: 3)
+        sfx.play(.giggle)
+        if canMove { robot.play(.wiggle) }
+        petXP(2)
+        say(["Ai, que carinho bom! Te adoro!", "Hehe, eu amo carinho!"].randomElement() ?? "Que carinho bom!", emotion: .love, listenAfter: false)
+    }
+
+    func sleepNow() {
+        lastActivity = Date()
+        conversation = false
+        afterSpeech = { [weak self] in self?.goToSleep() }
+        say("Tá bom. Boa soneca pra mim!", emotion: .sleepy, listenAfter: false)
+    }
+
+    // MARK: Agenda e listas
+
+    private func refreshAgenda(force: Bool) {
+        guard settings.useCalendar, agenda.eventsOK else { return }
+        if force || Date().timeIntervalSince(agenda.lastRefresh) > 600 { agenda.refresh() }
+    }
+
+    func requestAgendaAccess(_ done: @escaping (String) -> Void) {
+        agenda.requestEvents { [weak self] ev in
+            self?.agenda.requestReminders { rem in
+                self?.refreshAgenda(force: true)
+                self?.pullLists()
+                done("Agenda: \(ev ? "liberada" : "sem acesso"). Lembretes: \(rem ? "liberados" : "sem acesso").\((ev && rem) ? "" : " Libere em Ajustes do iPhone > Looi Livre.")")
+            }
+        }
+    }
+
+    private func applyListChange(name: String, add: [String], remove: [String], clear: Bool) {
+        let list = Lists.name(name.isEmpty ? "compras" : name)
+        lastListsPush = Date()
+        if clear { lists.clear(list) }
+        if !remove.isEmpty { lists.remove(remove, from: list) }
+        let added = add.isEmpty ? [] : lists.add(add, to: list)
+        guard settings.syncLists else { return }
+        let push: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            if clear { self.agenda.pushComplete(list: list, items: nil) }
+            if !remove.isEmpty { self.agenda.pushComplete(list: list, items: remove) }
+            if !added.isEmpty { self.agenda.pushAdd(list: list, items: added) }
+        }
+        if agenda.remindersOK {
+            push()
+        } else if !agenda.remindersAsked {
+            agenda.requestReminders { ok in if ok { push() } }
+        }
+    }
+
+    func removeListItem(_ list: String, _ item: String) {
+        lastListsPush = Date()
+        lists.remove([item], from: list)
+        if settings.syncLists { agenda.pushComplete(list: list, items: [item]) }
+    }
+
+    private func pullLists() {
+        guard settings.syncLists, agenda.remindersOK, Date().timeIntervalSince(lastListsPush) > 90 else { return }
+        for name in lists.names {
+            agenda.pull(list: name) { [weak self] items in
+                guard let self = self, let items = items, Date().timeIntervalSince(self.lastListsPush) > 90 else { return }
+                self.lists.replace(name, with: items)
+            }
+        }
+    }
+
+    // MARK: Bom dia e boa noite
+
+    private func shouldAutoMorning(_ now: Date) -> Bool {
+        let h = Calendar.current.component(.hour, from: now)
+        return settings.autoMorning && h >= 5 && h < 11 && !quiet
+            && UserDefaults.standard.string(forKey: "looi.lastMorning") != Companion.dayKey(now)
+    }
+
+    private func birthdayGreeting(_ now: Date) -> Bool {
+        guard FaceTheme.isBirthday(settings.birthday, date: now),
+              UserDefaults.standard.string(forKey: "looi.lastBirthday") != Companion.dayKey(now) else { return false }
+        UserDefaults.standard.set(Companion.dayKey(now), forKey: "looi.lastBirthday")
+        sfx.play(.win)
+        face.show(.love, for: 3)
+        if canMove { robot.play(.dance) }
+        say("Feliz aniversário\(userNameSuffix)! Hoje o dia é todo seu! Muitas felicidades, saúde e conquistas!", emotion: .happy, listenAfter: false)
+        return true
+    }
+
+    private func todaysReminders() -> String {
+        reminders.items
+            .filter { Calendar.current.isDateInToday($0.date) && !$0.isTimer }
+            .map { "\($0.text) às \(Companion.clock($0.date))" }
+            .joined(separator: "; ")
+    }
+
+    private func tomorrowsReminders() -> String {
+        reminders.items
+            .filter { Calendar.current.isDateInTomorrow($0.date) && !$0.isTimer }
+            .map { $0.alarm ? "despertador às \(Companion.clock($0.date))" : "\($0.text) às \(Companion.clock($0.date))" }
+            .joined(separator: "; ")
+    }
+
+    /// Resumo falado do dia: clima, agenda, lembretes, listas e uma notícia.
+    func morningBriefing() {
+        lastActivity = Date()
+        UserDefaults.standard.set(Companion.dayKey(), forKey: "looi.lastMorning")
+        if mode == .sleeping { wake() }
+        listener.stop()
+        conversation = false
+        let go: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.refreshAgenda(force: true)
+            let today = self.settings.useCalendar ? self.agenda.todayText() : ""
+            let rems = self.todaysReminders()
+            guard self.hasKey else {
+                var t = "Bom dia\(self.userNameSuffix)!"
+                t += today.isEmpty ? " Hoje sua agenda está livre." : " Hoje você tem: \(today)."
+                if !rems.isEmpty { t += " Lembretes: \(rems)." }
+                t += " Tenha um ótimo dia!"
+                self.say(t, emotion: .happy, listenAfter: false)
+                return
+            }
+            let birthday = FaceTheme.isBirthday(self.settings.birthday) ? " Hoje é o meu aniversário: comece me dando parabéns com alegria!" : ""
+            let pendings = self.lists.lists.filter { !$0.value.isEmpty }.map { "\($0.key): \($0.value.joined(separator: ", "))" }.joined(separator: "; ")
+            let prompt = """
+            Faça agora o meu resumo de bom dia, falado, animado e em até 9 frases curtas, sem listas:\(birthday)
+            1) Dê bom dia. 2) Pesquise no Google e diga a previsão do tempo de hoje em \(self.settings.city) (temperatura e chance de chuva). \
+            3) Meus compromissos de hoje: \(today.isEmpty ? "nenhum" : today). 4) Meus lembretes de hoje: \(rems.isEmpty ? "nenhum" : rems). \
+            5) Listas com itens pendentes: \(pendings.isEmpty ? "nenhuma" : pendings) (só mencione se houver). \
+            6) Pesquise e conte uma notícia importante ou boa do Brasil de hoje. 7) Termine com uma frase curta de motivação.
+            """
+            self.briefingPending = true
+            self.lastUserText = "bom dia"
+            self.caption = "Bom dia! Preparando o resumo do dia…"
+            self.setMode(.thinking)
+            self.askBrain(prompt, image: nil, historyText: "Me dê o resumo de bom dia.")
+        }
+        if settings.useCalendar && !agenda.eventsAsked {
+            agenda.requestEvents { _ in go() }
+        } else {
+            go()
+        }
+    }
+
+    /// Rotina de boa noite: amanhã, despertador, apaga as luzes (atalho) e dorme.
+    func goodNight() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        refreshAgenda(force: true)
+        let tomorrow = settings.useCalendar ? agenda.tomorrowText() : ""
+        let rems = tomorrowsReminders()
+        var t = "Boa noite\(userNameSuffix)!"
+        t += tomorrow.isEmpty ? " Amanhã sua agenda está livre." : " Amanhã você tem: \(tomorrow)."
+        if !rems.isEmpty { t += " Lembretes de amanhã: \(rems)." }
+        t += " Durma bem, eu também vou descansar."
+        conversation = false
+        if focus != nil { focus = nil }
+        afterSpeech = { [weak self] in
+            guard let self = self else { return }
+            let sc = self.settings.nightShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.goToSleep()
+            if !sc.isEmpty {
+                self.sleepOnReturn = true
+                self.runHome(sc)
+            }
+        }
+        say(t, emotion: .sleepy, listenAfter: false)
+    }
+
+    // MARK: Despertador
+
+    private func startAlarm() {
+        if activeGame != nil { activeGame = nil }
+        endMiniGames()
+        listener.stop()
+        voice.stop()
+        conversation = false
+        afterSpeech = nil
+        alarmRinging = true
+        alarmStart = Date()
+        alarmBeats = 0
+        setMode(.idle)
+        caption = "Toque na tela para desligar o despertador"
+        stickyCaption = true
+        alarmTimer?.invalidate()
+        alarmTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: true) { [weak self] _ in self?.alarmBeat() }
+        alarmBeat()
+    }
+
+    private func alarmBeat() {
+        guard alarmRinging else { return }
+        if Date().timeIntervalSince(alarmStart) > 120 {
+            stopAlarm(byUser: false)
+            return
+        }
+        alarmBeats += 1
+        sfx.play(.alarm, volume: 1.0, force: true)
+        face.show(alarmBeats % 2 == 0 ? .surprised : .happy, for: 1.6)
+        if robot.isReady {
+            robot.setLight(alarmBeats % 2 == 1)
+            if settings.allowMovement && !stayMode && alarmBeats % 4 == 1 { robot.play(.dance) }
+        }
+    }
+
+    func stopAlarm(byUser: Bool, quiet silent: Bool = false) {
+        guard alarmRinging else { return }
+        alarmRinging = false
+        alarmTimer?.invalidate()
+        alarmTimer = nil
+        if robot.isReady { robot.setLight(false) }
+        stickyCaption = false
+        caption = ""
+        lastActivity = Date()
+        guard !silent else { return }
+        let h = Calendar.current.component(.hour, from: Date())
+        if byUser && h >= 4 && h < 12 {
+            morningBriefing()
+        } else {
+            say(byUser ? "Despertador desligado." : "Desliguei o despertador.", emotion: .happy, listenAfter: false)
+        }
+    }
+
+    // MARK: Modo foco (Pomodoro)
+
+    func startFocus(announce: Bool = true) {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        let mins = max(1, settings.focusMinutes)
+        focus = FocusState(resting: false, ends: Date().addingTimeInterval(mins * 60))
+        if robot.isReady { robot.stop() }
+        guard announce else { return }
+        conversation = false
+        say("Modo foco ligado! São \(Int(mins)) minutos de concentração. Vou ficar quietinho torcendo por você.", emotion: .happy, listenAfter: false)
+    }
+
+    func stopFocus(announce: Bool = true) {
+        let had = focus != nil
+        focus = nil
+        guard announce else { return }
+        conversation = false
+        say(had ? "Modo foco encerrado." : "O modo foco já estava desligado.", emotion: .neutral, listenAfter: false)
+    }
+
+    func toggleFocus() {
+        if focus == nil { startFocus() } else { stopFocus() }
+    }
+
+    private func focusTick(_ now: Date) {
+        guard let f = focus, now >= f.ends, mode == .idle || mode == .sleeping, !alarmRinging else { return }
+        if mode == .sleeping { wake() }
+        if !f.resting {
+            let mins = max(1, settings.breakMinutes)
+            focus = FocusState(resting: true, ends: now.addingTimeInterval(mins * 60))
+            sfx.play(.win, force: true)
+            face.show(.happy, for: 3)
+            if canMove { robot.play(.dance) }
+            petXP(10)
+            say("Parabéns, pomodoro concluído! Agora faça uma pausa de \(Int(mins)) minutos: levanta, estica o corpo e bebe uma água.",
+                emotion: .happy, listenAfter: false)
+        } else {
+            focus = nil
+            sfx.play(.tick, force: true)
+            say("A pausa acabou! Quer mais um ciclo? É só dizer: modo foco.", emotion: .happy, listenAfter: false)
+        }
+    }
+
+    // MARK: Modo vigia (Telegram)
+
+    func startGuard(announce: Bool = true) {
+        lastActivity = Date()
+        guard settings.telegramReady else {
+            conversation = false
+            say("Para o modo vigia me avisar, configure o Telegram nos Ajustes, na parte Modo vigia.", emotion: .confused, listenAfter: false)
+            return
+        }
+        if mode == .sleeping { wake() }
+        guardOn = true
+        guardArmedAt = Date().addingTimeInterval(30)
+        conversation = false
+        if !tracker.isRunning { tracker.start() }
+        sound.setEnabled(true)
+        if robot.isReady { robot.stop() }
+        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
+                             text: "🤖 Looi: modo vigia ligado às \(Companion.clock(Date())). Começo a vigiar em 30 segundos.")
+        guard announce else { return }
+        say("Modo vigia ligado! Em 30 segundos começo a vigiar. Se alguém aparecer, te mando uma foto no Telegram.",
+            emotion: .neutral, listenAfter: false)
+    }
+
+    func stopGuard(announce: Bool = true) {
+        guard guardOn else {
+            if announce { say("O modo vigia já estava desligado.", emotion: .neutral, listenAfter: false) }
+            return
+        }
+        guardOn = false
+        guardArmedAt = .distantFuture
+        if !trackerOn && rps == nil && !cameraBorrowed { tracker.stop() }
+        sound.setEnabled(settings.soundReactions)
+        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
+                             text: "🤖 Looi: modo vigia desligado às \(Companion.clock(Date())).")
+        guard announce else { return }
+        conversation = false
+        say("Modo vigia desligado. Que bom que você voltou!", emotion: .happy, listenAfter: false)
+    }
+
+    func toggleGuard() {
+        if guardOn { stopGuard() } else { startGuard() }
+    }
+
+    private func guardSawFace() {
+        let now = Date()
+        guard now >= guardArmedAt, now.timeIntervalSince(lastGuardPhoto) > 60 else { return }
+        lastGuardPhoto = now
+        face.show(.surprised, for: 2)
+        let token = settings.telegramToken
+        let chat = settings.telegramChat
+        let time = Companion.clock(now)
+        tracker.snapshotHD(maxSide: 1280) { data in
+            guard let d = data else {
+                Telegram.sendMessage(token: token, chat: chat, text: "👀 Looi: alguém apareceu na frente da câmera às \(time).")
+                return
+            }
+            Telegram.sendPhoto(token: token, chat: chat, jpeg: d, caption: "👀 Alguém apareceu na frente do Looi às \(time).")
+        }
+    }
+
+    private func guardHeard(_ id: String) {
+        let now = Date()
+        guard now >= guardArmedAt, now.timeIntervalSince(lastGuardSound) > 60 else { return }
+        let s = id.lowercased()
+        var what: String?
+        if let k = SoundSense.kind(of: id) {
+            switch k {
+            case .dog: what = "um cachorro latindo"
+            case .door: what = "a campainha ou batidas na porta"
+            case .alarm: what = "um alarme ou sirene"
+            case .glass: what = "vidro quebrando"
+            case .baby: what = "um bebê chorando"
+            case .laughter: what = "risadas"
+            default: what = nil
+            }
+        } else if s == "barulho" {
+            what = "um barulho alto"
+        } else if s.contains("speech") || s.contains("conversation") || s.contains("shout") || s.contains("yell") {
+            what = "vozes"
+        } else if s.contains("footstep") {
+            what = "passos"
+        } else if s.contains("door") {
+            what = "uma porta"
+        }
+        guard let w = what else { return }
+        lastGuardSound = now
+        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
+                             text: "🔊 Looi: ouvi \(w) às \(Companion.clock(now)).")
+    }
+
+    func testTelegram(_ done: @escaping (String) -> Void) {
+        Telegram.sendMessage(token: settings.telegramToken, chat: settings.telegramChat,
+                             text: "🤖 Oi! Aqui é o Looi. O modo vigia vai te avisar por aqui.") { ok, msg in
+            done(ok ? "Mensagem enviada! Confira o Telegram." : "Não deu: \(msg)")
+        }
+    }
+
+    // MARK: Professor de inglês e modo criança
+
+    func setEnglish(_ on: Bool, announce: Bool = true) {
+        englishMode = on
+        listener.language = on ? "en-US" : "pt-BR"
+        voice.englishMode = on
+        guard announce else { return }
+        if on {
+            conversation = hasKey
+            say("Let's practice English! Talk to me in English and I will help you. Tradução: Vamos praticar inglês! Fale comigo em inglês que eu te ajudo.",
+                emotion: .happy, listenAfter: hasKey)
+        } else {
+            conversation = false
+            say("Voltei para o português! Ótima aula, continue praticando.", emotion: .happy, listenAfter: false)
+        }
+    }
+
+    func toggleEnglish() { setEnglish(!englishMode) }
+
+    func setKidMode(_ on: Bool) {
+        settings.kidMode = on
+        conversation = false
+        say(on ? "Modo criança ligado! Vamos brincar e aprender juntos!" : "Modo criança desligado.", emotion: .happy, listenAfter: false)
+    }
+
+    // MARK: Foto
+
+    func takePhoto(announce: Bool = true) {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        listener.stop()
+        conversation = false
+        withCamera { [weak self] ready in
+            guard let self = self else { return }
+            guard ready else {
+                self.say("Não consegui abrir a câmera. Libere a câmera para o Looi Livre nos Ajustes do iPhone.", emotion: .sad, listenAfter: false)
+                return
+            }
+            self.afterSpeech = { [weak self] in self?.photoCountdown(3) }
+            self.say(announce ? "Olha pra mim e sorria! Vou contar até três." : "Sorria!", emotion: .happy, listenAfter: false)
+        }
+    }
+
+    private func photoCountdown(_ n: Int) {
+        if n > 0 {
+            photoCount = n
+            sfx.play(.tick, force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in self?.photoCountdown(n - 1) }
+            return
+        }
+        photoCount = 0
+        let once = OnceFlag()
+        let finish: (UIImage?) -> Void = { [weak self] img in
+            guard once.take(), let self = self else { return }
+            self.photoCount = nil
+            guard let img = img else {
+                self.say("Ops, a foto não saiu. Vamos tentar de novo?", emotion: .confused, listenAfter: false)
+                return
+            }
+            self.sfx.play(.shutter, force: true)
+            self.photoFlash = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.photoFlash = false }
+            self.savePhoto(img)
+        }
+        tracker.capturePhoto(finish)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { finish(nil) }
+    }
+
+    private func savePhoto(_ img: UIImage) {
+        let done: (Bool) -> Void = { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.petXP(2)
+                self.releaseCameraLater()
+                self.say(ok ? "Ficou ótima! Salvei a foto no app Fotos."
+                            : "Tirei a foto, mas não tenho permissão para salvar. Libere em Ajustes do iPhone > Looi Livre > Fotos.",
+                         emotion: ok ? .happy : .sad, listenAfter: false)
+            }
+        }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                done(false)
+                return
+            }
+            PHPhotoLibrary.shared().performChanges({
+                _ = PHAssetChangeRequest.creationRequestForAsset(from: img)
+            }, completionHandler: { ok, _ in
+                done(ok)
+            })
+        }
+    }
+
+    // MARK: Gestos da mão
+
+    static func isWave(_ xs: [CGFloat]) -> Bool {
+        guard xs.count >= 5, let mn = xs.min(), let mx = xs.max(), mx - mn > 0.12 else { return false }
+        var changes = 0
+        var dir: CGFloat = 0
+        for i in 1..<xs.count {
+            let d = xs[i] - xs[i - 1]
+            if abs(d) < 0.025 { continue }
+            let sign: CGFloat = d > 0 ? 1 : -1
+            if dir != 0 && sign != dir { changes += 1 }
+            dir = sign
+        }
+        return changes >= 2
+    }
+
+    private func handUpdate(_ h: HandInfo?) {
+        if let g = rps {
+            g.see(h?.shape)
+            return
+        }
+        let now = Date()
+        guard let h = h else {
+            handShape = nil
+            wrist.removeAll()
+            return
+        }
+        guard settings.handGestures, activeGame == nil, simon == nil, numberGame == nil, !quiet, photoCount == nil,
+              mode == .idle || mode == .speaking else { return }
+        if h.shape != handShape {
+            handShape = h.shape
+            handSince = now
+        }
+        let held = now.timeIntervalSince(handSince)
+        wrist.append((date: now, x: h.x))
+        wrist = wrist.filter { now.timeIntervalSince($0.date) < 2.2 }
+
+        switch h.shape {
+        case .open:
+            if Companion.isWave(wrist.map { $0.x }) && now.timeIntervalSince(lastWave) > 15 {
+                lastWave = now
+                wrist.removeAll()
+                waveBack()
+                return
+            }
+            let xs = wrist.suffix(6).map { $0.x }
+            let spread = (xs.max() ?? 0) - (xs.min() ?? 0)
+            if spread < 0.07 && held > 1.3 && now.timeIntervalSince(lastPalm) > 10 && now.timeIntervalSince(lastWave) > 3 {
+                lastPalm = now
+                palmStop()
+            }
+        case .thumbsUp:
+            if held > 0.6 && now.timeIntervalSince(lastThumb) > 12 {
+                lastThumb = now
+                thumbsUp()
+            }
+        case .fist:
+            if held > 0.9 && now.timeIntervalSince(lastFist) > 20 {
+                lastFist = now
+                fistBump()
+            }
+        default:
+            break
+        }
+    }
+
+    private func waveBack() {
+        guard mode == .idle else { return }
+        lastActivity = Date()
+        face.show(.happy, for: 2.5)
+        if canMove { robot.play(.wiggle) }
+        pet.cheer(3)
+        react(["Oi, oi! Tchauzinho pra você também!", "Olá! Eu também tô acenando!", "Oiê!"])
+    }
+
+    private func palmStop() {
+        lastActivity = Date()
+        if robot.isExploring {
+            robot.stop()
+            face.show(.surprised, for: 1.5)
+            react(["Tá bom, parei!", "Opa, parei!"])
+        } else if mode == .speaking {
+            voice.stop()
+            afterSpeech = nil
+            conversation = false
+            caption = ""
+            setMode(.idle)
+            face.show(.surprised, for: 1.2)
+        } else if mode == .idle {
+            face.show(.happy, for: 2)
+            sfx.play(.pop)
+            react(["Bate aqui!", "Toca aqui!"])
+        }
+    }
+
+    private func thumbsUp() {
+        guard mode == .idle else { return }
+        lastActivity = Date()
+        face.show(.happy, for: 2.5)
+        sfx.play(.pop)
+        if robot.isReady && settings.allowMovement { robot.play(.nod) }
+        react(["Joinha!", "Valeu!", "Beleza!"])
+    }
+
+    private func fistBump() {
+        guard mode == .idle else { return }
+        lastActivity = Date()
+        face.show(.laugh, for: 2)
+        sfx.play(.pop, after: 0.25)
+        if canMove { robot.move(speed: 30, turn: 0, for: 0.25) }
+        react(["Soquinho! Pou!", "Toca aqui, parceiro!"])
+    }
+
+    // MARK: Sorriso
+
+    private func smileUpdate(_ smiling: Bool) {
+        let now = Date()
+        guard settings.smileMirror, activeGame == nil, rps == nil, simon == nil else { return }
+        if smiling {
+            smileStreak += 1
+            seriousSince = nil
+            if smileStreak >= 2 && mode == .idle && !quiet && !face.isActing && now.timeIntervalSince(lastSmileMirror) > 12 {
+                lastSmileMirror = now
+                face.show(.happy, for: 2.5)
+                if now.timeIntervalSince(lastSmileLine) > 900 && Double.random(in: 0...1) < 0.35 {
+                    lastSmileLine = now
+                    react(["Adoro esse sorriso!", "Que sorriso bonito!", "Você sorriu, eu sorrio junto!"])
+                }
+            }
+        } else {
+            smileStreak = 0
+            if seriousSince == nil { seriousSince = now }
+            if let since = seriousSince, now.timeIntervalSince(since) > 25 * 60, now.timeIntervalSince(lastAskOK) > 3 * 3600,
+               mode == .idle, !quiet, focus == nil, hasKey, settings.speakReactions {
+                lastAskOK = now
+                seriousSince = nil
+                conversation = true
+                face.show(.curious, for: 2)
+                say("Ei, tá tudo bem? Você está sério faz um tempinho. Quer uma pausa, uma piada ou conversar?",
+                    emotion: .curious, listenAfter: true)
+            }
+        }
+    }
+
+    // MARK: Sons do ambiente
+
+    private static let soundCooldowns: [SoundSense.Kind: TimeInterval] = [
+        .music: 150, .applause: 30, .laughter: 40, .dog: 180, .cat: 180, .baby: 300, .door: 60, .alarm: 60, .glass: 60
+    ]
+
+    private func soundHeard(_ id: String, _ confidence: Double) {
+        let now = Date()
+        if guardOn {
+            guardHeard(id)
+            return
+        }
+        guard settings.soundReactions, let kind = SoundSense.kind(of: id) else { return }
+        guard mode == .idle || mode == .sleeping, !voice.isSpeaking, now.timeIntervalSince(sfx.lastPlay) > 3.5,
+              now.timeIntervalSince(lastSpeechEnd) > 2, activeGame == nil, rps == nil, simon == nil, !quiet,
+              photoCount == nil else { return }
+        var hits = (soundHits[kind] ?? []).filter { now.timeIntervalSince($0) < (kind == .music ? 10 : 5) }
+        hits.append(now)
+        soundHits[kind] = hits
+        let needed = kind == .music ? 4 : (kind == .baby ? 3 : 2)
+        guard hits.count >= needed else { return }
+        if let last = soundCooldown[kind], now.timeIntervalSince(last) < (Companion.soundCooldowns[kind] ?? 60) { return }
+        guard now.timeIntervalSince(lastSoundReaction) > 8 else { return }
+        soundCooldown[kind] = now
+        lastSoundReaction = now
+        soundHits[kind] = []
+        reactToSound(kind)
+    }
+
+    private func reactToSound(_ kind: SoundSense.Kind) {
+        let asleep = mode == .sleeping
+        switch kind {
+        case .music:
+            guard !asleep else { return }
+            face.play(.whistle)
+            if canMove { robot.play(.dance) }
+            if Double.random(in: 0...1) < 0.3 { react(["Adoro essa música!", "Que música boa, bora dançar!"]) }
+        case .applause:
+            guard !asleep else { return }
+            face.show(.happy, for: 2.5)
+            if robot.isReady && settings.allowMovement { robot.play(.nod) }
+            react(["Obrigado, obrigado!", "Uau, palmas pra mim?"])
+        case .laughter:
+            guard !asleep else { return }
+            face.play(.giggle)
+            sfx.play(.giggle)
+            react(["Hahaha, do que você tá rindo?", "Hehe, sua risada é contagiante!"])
+        case .dog:
+            guard !asleep else { return }
+            face.show(.surprised, for: 2)
+            react(["Au au! Tem um cachorro aí?", "Ouvi um au au!"])
+        case .cat:
+            guard !asleep else { return }
+            face.show(.love, for: 2)
+            react(["Miau! Ouvi um gatinho!", "Tem um gatinho por aí?"])
+        case .baby:
+            if asleep { wake() }
+            face.show(.sad, for: 3)
+            react(["Ouvi um bebê chorando... tá tudo bem?"])
+        case .door:
+            if asleep { wake() }
+            face.show(.surprised, for: 2)
+            react(["Acho que tem alguém na porta!", "Ding dong! Vai lá ver quem é."])
+        case .alarm:
+            if asleep { wake() }
+            face.show(.scared, for: 3)
+            react(["Opa, tem um alarme tocando! Vai ver o que é."])
+        case .glass:
+            face.show(.scared, for: 2.5)
+            react(["Eita! Algo quebrou?"])
+        }
+    }
+
+    private func loudHeard() {
+        let now = Date()
+        if guardOn {
+            guardHeard("barulho")
+            return
+        }
+        guard settings.soundReactions, mode == .idle || mode == .sleeping, !voice.isSpeaking,
+              now.timeIntervalSince(sfx.lastPlay) > 3, now.timeIntervalSince(lastSpeechEnd) > 2,
+              now.timeIntervalSince(lastLoud) > 30, activeGame == nil, rps == nil, simon == nil, !quiet, photoCount == nil else { return }
+        lastLoud = now
+        if mode == .sleeping { setMode(.idle) }
+        face.show(.scared, for: 2.5)
+        if canMove { robot.play(.back) }
+        react(["Ai, que susto!", "Eita! Que barulho foi esse?"])
+    }
+
+    // MARK: Jogos novos
+
+    func endMiniGames() {
+        rps?.stop()
+        rps = nil
+        simon?.stop()
+        simon = nil
+        numberGame = nil
+        tracker.setHands(settings.handGestures)
+        if cameraBorrowed { releaseCameraLater() }
+        lastActivity = Date()
+        if mode == .speaking {
+            voice.stop()
+            setMode(.idle)
+        }
+    }
+
+    private func prepareGame() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        if activeGame != nil { activeGame = nil }
+        if rps != nil || simon != nil { endMiniGames() }
+        numberGame = nil
+        listener.stop()
+        voice.stop()
+        robot.stop()
+        conversation = false
+        afterSpeech = nil
+        caption = ""
+        setMode(.idle)
+    }
+
+    func startRPS() {
+        prepareGame()
+        let g = RPSGame()
+        g.onEvent = { [weak self] e in self?.rpsEvent(e) }
+        rps = g
+        tracker.setHands(true)
+        withCamera { [weak self] ok in
+            guard let self = self, self.rps === g else { return }
+            g.start()
+            self.say(ok ? "Pedra, papel e tesoura! Melhor de três. Mostre a mão para a câmera quando aparecer o já!"
+                        : "Preciso da câmera para ver sua mão. Libere a câmera nos Ajustes do iPhone.",
+                     emotion: .happy, listenAfter: false)
+        }
+    }
+
+    private func rpsEvent(_ e: RPSEvent) {
+        guard let g = rps else { return }
+        switch e {
+        case .countdown:
+            sfx.play(.tick, force: true)
+        case .go:
+            sfx.play(.pop, force: true)
+        case .noHand:
+            say("Não vi sua mão! Mostre bem pra câmera.", emotion: .confused, listenAfter: false)
+        case .round(let text):
+            if robot.isReady && settings.allowMovement { robot.play(.nod) }
+            say(text, emotion: .happy, listenAfter: false)
+        case .over(let won, let text):
+            if won { sfx.play(.win, force: true) } else if canMove { robot.play(.dance) }
+            petXP(5)
+            say(text, emotion: won ? .happy : .laugh, listenAfter: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in
+                guard let self = self, self.rps === g else { return }
+                self.endMiniGames()
+            }
+        }
+    }
+
+    func startSimon() {
+        prepareGame()
+        let g = SimonGame()
+        g.onEvent = { [weak self] e in self?.simonEvent(e) }
+        simon = g
+        g.start()
+        say("Jogo da memória! Eu acendo as cores e você repete tocando nos quadrados.", emotion: .happy, listenAfter: false)
+    }
+
+    private func simonEvent(_ e: SimonEvent) {
+        switch e {
+        case .tone(let i):
+            let pads: [SoundFX.Kind] = [.pad0, .pad1, .pad2, .pad3]
+            sfx.play(pads[max(0, min(3, i))], force: true)
+        case .success(let level):
+            if level % 3 == 0 {
+                sfx.play(.levelUp, after: 0.35, volume: 0.6)
+                if robot.isReady && settings.allowMovement { robot.play(.nod) }
+            }
+        case .fail(let score):
+            sfx.play(.fail, force: true)
+            petXP(min(10, max(1, score)))
+            let text = score >= 8 ? "Uau, \(score) níveis! Você tem uma memória incrível!"
+                : (score >= 4 ? "Muito bem, \(score) níveis! Quer tentar de novo?" : "Errou! Você fez \(score). Bora de novo?")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.say(text, emotion: score >= 4 ? .happy : .laugh, listenAfter: false)
+            }
+        }
+    }
+
+    func restartSimon() {
+        startSimon()
+    }
+
+    func startNumberGame() {
+        prepareGame()
+        numberGame = (target: Int.random(in: 1...100), tries: 0)
+        conversation = true
+        stickyCaption = false
+        say("Pensei num número de 1 a 100. Tenta adivinhar! Eu digo se é maior ou menor.", emotion: .happy, listenAfter: true)
+    }
+
+    static func parseNumber(_ s: String) -> Int? {
+        if let run = s.split(whereSeparator: { !($0.isASCII && $0.isNumber) }).first, let n = Int(run) { return n }
+        let words: [String: Int] = [
+            "zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4, "cinco": 5, "seis": 6, "sete": 7,
+            "oito": 8, "nove": 9, "dez": 10, "onze": 11, "doze": 12, "treze": 13, "catorze": 14, "quatorze": 14, "quinze": 15,
+            "dezesseis": 16, "dezessete": 17, "dezoito": 18, "dezenove": 19, "vinte": 20, "trinta": 30, "quarenta": 40,
+            "cinquenta": 50, "sessenta": 60, "setenta": 70, "oitenta": 80, "noventa": 90, "cem": 100, "cento": 100
+        ]
+        var total = 0
+        var found = false
+        for w in s.split(separator: " ") {
+            if let v = words[String(w)] {
+                total += v
+                found = true
+            }
+        }
+        return found ? total : nil
+    }
+
+    private func handleNumberGuess(_ text: String) -> Bool {
+        guard var g = numberGame else { return false }
+        let s = Companion.norm(text)
+        if ["desisto", "parar", "chega", "sair", "tchau", "cansei"].contains(where: { s.contains($0) }) || s == "para" {
+            numberGame = nil
+            conversation = false
+            say("Tudo bem! O número era \(g.target).", emotion: .neutral, listenAfter: false)
+            return true
+        }
+        guard let n = Companion.parseNumber(s) else {
+            say("Não entendi o número. Fala só o número, tipo quarenta e dois.", emotion: .confused, listenAfter: true)
+            return true
+        }
+        g.tries += 1
+        if n == g.target {
+            numberGame = nil
+            conversation = false
+            sfx.play(.win)
+            if canMove { robot.play(.dance) }
+            petXP(5)
+            say("Acertou! Era \(n)! Você conseguiu em \(g.tries) \(g.tries == 1 ? "tentativa" : "tentativas").", emotion: .happy, listenAfter: false)
+        } else {
+            numberGame = g
+            let hint = n < g.target ? "É maior que \(n)." : "É menor que \(n)."
+            say(g.tries >= 7 ? hint + " Tá quase!" : hint, emotion: .curious, listenAfter: true)
+        }
+        return true
+    }
+
+    /// Jogos e histórias conduzidos pela IA.
+    func startTalkGame(_ kind: String) {
+        prepareGame()
+        guard hasKey else {
+            startListening()
+            return
+        }
+        let prompt: String
+        let label: String
+        var keep = true
+        switch kind {
+        case "charadas":
+            prompt = "Vamos brincar de charadas! Diga uma charada divertida de cada vez (do tipo \"o que é, o que é\"), espere minha resposta, diga se acertei ou dê uma dica se eu pedir, e conte os pontos. Depois de 5 charadas, diga o placar final."
+            label = "Charadas!"
+        case "historia":
+            prompt = "Vamos criar uma história juntos! Comece uma história curta, original e divertida em 2 ou 3 frases e me pergunte o que acontece depois. Continue com o que eu disser, sempre terminando com uma pergunta. Depois de umas 6 rodadas, dê um final bonito."
+            label = "História juntos!"
+        default:
+            prompt = "Conte uma história curta e original, de 8 a 12 frases, \(settings.kidMode ? "para uma criança, com uma mensagem bonita no final" : "divertida e criativa"). Nesta resposta você pode falar mais de 3 frases."
+            label = "Era uma vez…"
+            keep = false
+        }
+        conversation = keep
+        lastUserText = prompt
+        caption = label
+        setMode(.thinking)
+        askBrain(prompt, image: nil)
     }
 }
