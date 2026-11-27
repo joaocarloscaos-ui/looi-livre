@@ -14,6 +14,20 @@ App próprio para o robô **LOOI** (TangibleFuture), sem mensalidade. Ele roda n
 - **Visão:** pergunte "o que você está vendo?" e ele manda uma foto da câmera frontal para a IA.
 - **Vida própria:** olhares, gestos de vez em quando e dorme quando fica parado (acorda com toque ou ao ver você).
 
+## Novidades da versão 3.0
+
+- **Gestos da mão**: acene e ele acena de volta; joinha; palma parada faz ele parar de andar; soquinho.
+- **Sorriso**: quando você sorri, ele sorri junto. Se você ficar sério muito tempo, ele pergunta se está tudo bem.
+- **Sons do ambiente** (no próprio iPhone): dança com música, agradece palmas, ri junto, comenta cachorro, gato, bebê chorando, campainha e se assusta com barulho alto.
+- **Agenda do iPhone**: "o que tenho hoje?", "marca dentista amanhã às 15h".
+- **Bom dia / Boa noite**: clima da sua cidade, agenda, lembretes e notícia; de noite fala de amanhã, roda o atalho da noite e dorme.
+- **Professor de inglês**: "modo inglês" (corrige e traduz para o português no fim).
+- **Leitura pela câmera**: "lê isso pra mim".
+- **Bichinho virtual**: energia, felicidade, nível; "toma energia" para alimentar.
+- **Enfeites por data**: Natal, Ano Novo, Carnaval, Festa Junina, Halloween e aniversário.
+- **Jogos novos**: pedra, papel e tesoura com a mão, jogo da memória, adivinhe o número, charadas, história juntos.
+- **Modo criança**, **foto com contagem** ("tira uma foto minha"), **modo foco** (Pomodoro), **listas** (também no app Lembretes), **despertador** ("me acorda às 7") e **modo vigia** (manda foto no Telegram).
+
 ## Como o app é gerado
 
 O GitHub Actions compila o projeto num Mac na nuvem (`.github/workflows/build.yml`) e publica o arquivo `LooiLivre.ipa` na página **Releases** do repositório. Esse arquivo se instala no iPhone pelo Windows com o **Sideloadly**.
