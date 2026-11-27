@@ -148,6 +148,8 @@ struct SettingsView: View {
                 }
             }
             Toggle("Falar quando eu tocar nele", isOn: $s.speakReactions)
+            Toggle("Reações espontâneas (bocejar, espirrar, assobiar…)", isOn: $s.spontaneous)
+            Toggle("Efeitos sonoros", isOn: $s.soundEffects)
             Stepper(s.sleepMinutes == 0 ? "Nunca dormir" : "Dormir após \(Int(s.sleepMinutes)) min parado",
                     value: $s.sleepMinutes, in: 0...60, step: 1)
         }
@@ -237,6 +239,12 @@ struct SettingsView: View {
             Toggle("Olhos seguem meu rosto", isOn: $s.faceTracking)
             Toggle("Inverter direção do olhar", isOn: $s.mirrorGaze)
             Toggle("Virar o corpo para me seguir", isOn: $s.followFace)
+            Toggle("Reagir quando eu comer ou beber", isOn: $s.foodReactions)
+            if s.foodReactions {
+                Text("A câmera vê agora: \(bot.sceneLabels.isEmpty ? "…" : bot.sceneLabels)")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
         } header: {
             Text("Câmera")
         } footer: {
@@ -290,7 +298,8 @@ struct SettingsView: View {
         Section("Como usar (versão \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"))") {
             Text("Diga \"Hey \(wakeName)\" ou toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
             Text("Diga \"explorar a mesa\", \"para\", \"acende o farol\", \"apaga o farol\" ou \"vai dormir\".")
-            Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo.")
+            Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo. Dois ou três toques rápidos fazem cócegas; quatro toques rápidos perto dos olhos deixam ele bravo, de olhos vermelhos.")
+            Text("Com a câmera ligada, se você comer ou beber na frente dele, ele lancha ou brinda junto com você.")
         }
         .font(.footnote)
     }

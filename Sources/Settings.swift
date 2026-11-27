@@ -143,6 +143,9 @@ final class AppSettings: ObservableObject {
     @Published var ttsModel: String { didSet { d.set(ttsModel, forKey: "ttsModel") } }
     @Published var webSearch: Bool { didSet { d.set(webSearch, forKey: "webSearch") } }
     @Published var homeShortcuts: [String] { didSet { d.set(homeShortcuts, forKey: "homeShortcuts") } }
+    @Published var foodReactions: Bool { didSet { d.set(foodReactions, forKey: "foodReactions") } }
+    @Published var soundEffects: Bool { didSet { d.set(soundEffects, forKey: "soundEffects") } }
+    @Published var spontaneous: Bool { didSet { d.set(spontaneous, forKey: "spontaneous") } }
 
     init() {
         let d = UserDefaults.standard
@@ -182,6 +185,9 @@ final class AppSettings: ObservableObject {
         ttsModel = d.string(forKey: "ttsModel") ?? "gemini-3.1-flash-tts-preview"
         webSearch = d.object(forKey: "webSearch") as? Bool ?? true
         homeShortcuts = d.stringArray(forKey: "homeShortcuts") ?? []
+        foodReactions = d.object(forKey: "foodReactions") as? Bool ?? true
+        soundEffects = d.object(forKey: "soundEffects") as? Bool ?? true
+        spontaneous = d.object(forKey: "spontaneous") as? Bool ?? true
     }
 
     var currentKey: String {

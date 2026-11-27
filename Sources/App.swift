@@ -33,10 +33,19 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            FaceView(face: bot.face)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture { bot.tapFace() }
+            GeometryReader { geo in
+                FaceView(face: bot.face)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { v in
+                                if abs(v.translation.width) < 15 && abs(v.translation.height) < 15 {
+                                    bot.tap(at: v.location, in: geo.size)
+                                }
+                            }
+                    )
+            }
+            .ignoresSafeArea()
 
             VStack(spacing: 0) {
                 HStack(spacing: 6) {

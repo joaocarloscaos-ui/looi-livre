@@ -13,6 +13,14 @@ enum ScreenOrientation {
 /// e tira uma foto pequena quando a IA precisa "ver".
 final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     var onFace: ((CGPoint?) -> Void)?
+    /// O que a câmera está vendo (classificação do próprio iPhone): rótulo e confiança.
+    var onScene: (([(String, Float)]) -> Void)?
+    private var classifyEnabled = false
+    private var lastClassify = Date.distantPast
+
+    func setClassify(_ on: Bool) {
+        queue.async { self.classifyEnabled = on }
+    }
 
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "looi.facetracker")
@@ -123,6 +131,19 @@ final class FaceTracker: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate 
         let now = Date()
         guard now.timeIntervalSince(lastRun) > 0.12 else { return }
         lastRun = now
+
+        if classifyEnabled && now.timeIntervalSince(lastClassify) > 1.4 {
+            lastClassify = now
+            let classify = VNClassifyImageRequest()
+            let h = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: exif, options: [:])
+            try? h.perform([classify])
+            let labels: [(String, Float)] = (classify.results ?? [])
+                .filter { $0.confidence > 0.08 }
+                .sorted { $0.confidence > $1.confidence }
+                .prefix(10)
+                .map { ($0.identifier, $0.confidence) }
+            DispatchQueue.main.async { self.onScene?(labels) }
+        }
 
         let request = VNDetectFaceRectanglesRequest()
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: exif, options: [:])

@@ -21,12 +21,14 @@ final class Companion: ObservableObject {
     let voice = Voice()
     let tracker = FaceTracker()
     let reminders = Reminders()
+    let sfx = SoundFX()
     private let brain = Brain()
 
     @Published private(set) var mode: BotMode = .idle
     @Published private(set) var caption = ""
     @Published private(set) var activeGame: GameModel?
     @Published private(set) var stayMode = false
+    @Published private(set) var sceneLabels = ""
 
     private var history: [ChatTurn] = []
     private var conversation = false
@@ -40,6 +42,12 @@ final class Companion: ObservableObject {
     private var lastFollow = Date.distantPast
     private var lastReaction = Date.distantPast
     private var lastGameLine = Date.distantPast
+    private var drinkHits: [Date] = []
+    private var foodHits: [Date] = []
+    private var lastToast = Date.distantPast
+    private var lastMeal = Date.distantPast
+    private var taps: [(date: Date, near: Bool)] = []
+    private var tapWork: DispatchWorkItem?
     private var nextIdleMove = Date().addingTimeInterval(40)
     private var idleTimer: Timer?
     private var bag = Set<AnyCancellable>()
@@ -68,6 +76,7 @@ final class Companion: ObservableObject {
         tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
         listener.onWake = { [weak self] in self?.wakeHeard() }
         face.levelProvider = { [weak self] in self?.voice.level ?? -1 }
+        tracker.onScene = { [weak self] labels in self?.sceneUpdate(labels) }
 
         applySettings()
         settings.objectWillChange
@@ -109,6 +118,8 @@ final class Companion: ObservableObject {
         voice.voiceId = settings.voiceId
         voice.rate = Float(settings.voiceRate)
         voice.pitch = Float(settings.voicePitch)
+        sfx.enabled = settings.soundEffects
+        tracker.setClassify(settings.foodReactions)
         voice.useGemini = settings.geminiVoiceOn
         voice.geminiKey = settings.geminiKey
         voice.geminiVoice = settings.geminiVoice
@@ -491,15 +502,209 @@ final class Companion: ObservableObject {
             return
         }
         if now >= nextIdleMove {
-            nextIdleMove = now.addingTimeInterval(Double.random(in: 35...90))
-            let roll = Int.random(in: 0..<10)
-            if roll < 5 {
+            nextIdleMove = now.addingTimeInterval(Double.random(in: 30...80))
+            let canMove = settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady
+            let roll = Int.random(in: 0..<12)
+            if settings.spontaneous && roll < 6 {
+                spontaneousAct()
+            } else {
                 face.show([Emotion.curious, .happy, .thinking, .surprised].randomElement() ?? .happy, for: 2.2)
-            }
-            if settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady && roll >= 3 {
-                robot.play([LooiGesture.lookAround, .lookUp, .wiggle, .nod, .lookDown].randomElement() ?? .lookAround)
+                if canMove {
+                    robot.play([LooiGesture.lookAround, .lookUp, .wiggle, .nod, .lookDown].randomElement() ?? .lookAround)
+                }
             }
         }
+    }
+
+    // MARK: Reações espontâneas e cenas
+
+    private func spontaneousAct() {
+        let canMove = settings.allowMovement && !stayMode && !robot.isExploring && robot.isReady
+        let options: [FaceAct] = [.yawn, .sneeze, .whistle, .dizzy, .giggle]
+        let a = options.randomElement() ?? .whistle
+        face.play(a)
+        var line: String?
+        switch a {
+        case .yawn:
+            sfx.play(.yawn)
+            if robot.isReady { robot.play(.lookUp) }
+            line = ["Que soninho...", "Uaaah, preciso de uma soneca."].randomElement()
+        case .sneeze:
+            sfx.play(.sneeze, after: 0.5)
+            if robot.isReady { DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.robot.play(.nod) } }
+            line = ["Saúde pra mim!", "Acho que entrou poeira no meu sensor."].randomElement()
+        case .whistle:
+            sfx.play(.whistle)
+            if canMove { robot.play(.wiggle) }
+            line = nil
+        case .dizzy:
+            sfx.play(.pop)
+            if canMove { robot.play(.spin) }
+            line = ["Opa, fiquei tonto!", "O mundo tá girando!"].randomElement()
+        case .giggle:
+            sfx.play(.giggle)
+            line = ["Hihi, lembrei de uma piada.", "Hehe!"].randomElement()
+        default:
+            break
+        }
+        if let l = line, settings.speakReactions, Double.random(in: 0...1) < 0.4 {
+            let delay = a.duration * 0.7
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.mode == .idle else { return }
+                self.say(l, emotion: .happy, listenAfter: false)
+            }
+        }
+    }
+
+    /// Ele "lancha" junto com você.
+    private func doEat(_ label: String) {
+        lastMeal = Date()
+        lastActivity = Date()
+        let symbol = ["bolt.fill", "battery.100.bolt", "carrot.fill", "birthday.cake.fill"].randomElement() ?? "bolt.fill"
+        face.play(.eat, symbol: symbol)
+        for d in [1.5, 2.3, 3.1] { sfx.play(.chew, after: d) }
+        if robot.isReady && settings.allowMovement && !stayMode { robot.play(.nod) }
+        if settings.speakReactions {
+            let line = ["Hum, hora do lanche! Vou comer um pouco de energia também.", "Que cheiro bom! Também vou lanchar.",
+                        "Comendo sem me chamar? Vou pegar o meu lanche!"].randomElement() ?? "Hora do lanche!"
+            say(line, emotion: .happy, listenAfter: false)
+        }
+    }
+
+    /// Ele levanta um copo e brinda com você.
+    private func doToast(_ label: String) {
+        lastToast = Date()
+        lastActivity = Date()
+        let l = label.lowercased()
+        let symbol: String
+        if l.contains("beer") { symbol = "mug.fill" }
+        else if l.contains("coffee") || l.contains("tea") { symbol = "cup.and.saucer.fill" }
+        else { symbol = "wineglass.fill" }
+        face.play(.toast, symbol: symbol)
+        let d = FaceAct.toast.duration
+        sfx.play(.clink, after: d * 0.32)
+        sfx.play(.gulp, after: d * 0.5)
+        sfx.play(.ahh, after: d * 0.86)
+        if robot.isReady && settings.allowMovement && !stayMode {
+            DispatchQueue.main.asyncAfter(deadline: .now() + d * 0.3) { [weak self] in self?.robot.play(.wiggle) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + d * 0.5) { [weak self] in self?.robot.play(.lookUp) }
+        }
+        if settings.speakReactions {
+            DispatchQueue.main.asyncAfter(deadline: .now() + d * 0.3) { [weak self] in
+                guard let self = self, self.mode == .idle else { return }
+                self.say(["Saúde!", "Tim-tim! Saúde!", "Um brinde a nós!"].randomElement() ?? "Saúde!", emotion: .laugh, listenAfter: false)
+            }
+        }
+    }
+
+    // MARK: O que a câmera vê
+
+    static let drinkWords: Set<String> = ["beer", "wine", "cocktail", "coffee", "tea", "juice", "drink", "beverage", "cup",
+                                          "mug", "wineglass", "bottle", "soda", "liquor", "whiskey", "champagne", "milk",
+                                          "smoothie", "espresso", "cappuccino", "latte", "lemonade", "alcohol", "glass", "can"]
+    static let foodWords: Set<String> = ["food", "sandwich", "burger", "hamburger", "pizza", "fruit", "apple", "banana",
+                                         "bread", "snack", "chips", "cookie", "cake", "dessert", "ice", "cream", "salad",
+                                         "pasta", "noodle", "noodles", "rice", "meal", "sushi", "taco", "hotdog", "popcorn",
+                                         "chocolate", "candy", "donut", "doughnut", "fries", "cereal", "meat", "steak",
+                                         "cheese", "biscuit", "cracker", "muffin", "croissant", "pastry", "burrito",
+                                         "dumpling", "soup", "yogurt", "sweets", "baked", "goods", "pie", "cupcake", "corn",
+                                         "grape", "strawberry", "watermelon", "orange", "egg", "bacon", "sausage"]
+
+    private static func tokens(_ id: String) -> [String] {
+        id.lowercased().split(whereSeparator: { $0 == "_" || $0 == " " || $0 == "-" }).map(String.init)
+    }
+
+    static func isDrink(_ id: String) -> Bool {
+        let t = tokens(id)
+        if t.contains("eyeglasses") || t.contains("sunglasses") || id.contains("glasses") { return false }
+        return t.contains { drinkWords.contains($0) }
+    }
+
+    static func isFood(_ id: String) -> Bool {
+        tokens(id).contains { foodWords.contains($0) }
+    }
+
+    private func sceneUpdate(_ labels: [(String, Float)]) {
+        sceneLabels = labels.prefix(4).map { "\($0.0) \(Int($0.1 * 100))%" }.joined(separator: ", ")
+        let now = Date()
+        guard settings.foodReactions, mode == .idle, activeGame == nil, !face.isActing,
+              now.timeIntervalSince(lastFaceSeen) < 3 else { return }
+        drinkHits = drinkHits.filter { now.timeIntervalSince($0) < 6 }
+        foodHits = foodHits.filter { now.timeIntervalSince($0) < 6 }
+        if let d = labels.first(where: { Companion.isDrink($0.0) && $0.1 >= 0.35 }) {
+            drinkHits.append(now)
+            if drinkHits.count >= 2 && now.timeIntervalSince(lastToast) > 240 {
+                drinkHits = []
+                doToast(d.0)
+            }
+        } else if let f = labels.first(where: { Companion.isFood($0.0) && $0.1 >= 0.35 }) {
+            foodHits.append(now)
+            if foodHits.count >= 2 && now.timeIntervalSince(lastMeal) > 240 {
+                foodHits = []
+                doEat(f.0)
+            }
+        }
+    }
+
+    // MARK: Toques na tela
+
+    /// Toques no rosto: 1 toque = conversar; 2-3 = cócegas; 4 seguidos perto dos olhos = fica bravo.
+    func tap(at point: CGPoint, in size: CGSize) {
+        let now = Date()
+        let near = Companion.isNearEyes(point, size)
+        taps = taps.filter { now.timeIntervalSince($0.date) < 1.6 } + [(date: now, near: near)]
+        tapWork?.cancel()
+        if taps.count >= 4 && taps.suffix(4).allSatisfy({ $0.near }) {
+            taps = []
+            getAngry()
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let n = self.taps.count
+            self.taps = []
+            if n <= 1 {
+                self.tapFace()
+            } else {
+                self.tickled()
+            }
+        }
+        tapWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    /// Perto dos olhos (acima, abaixo ou em cima deles).
+    static func isNearEyes(_ p: CGPoint, _ size: CGSize) -> Bool {
+        let W = size.width
+        let H = size.height
+        let base = min(W * 0.2, H * 0.40)
+        let spacing = min(W * 0.19, base * 1.3)
+        let cx = W / 2
+        let cy = H / 2 - base * 0.08
+        return abs(p.x - cx) <= spacing + base * 0.9 && abs(p.y - cy) <= base * 1.5
+    }
+
+    private func tickled() {
+        lastActivity = Date()
+        if mode == .sleeping { wake() }
+        face.play(.giggle)
+        sfx.play(.giggle)
+        if robot.isReady && settings.allowMovement && !stayMode { robot.play(.wiggle) }
+        if mode == .idle && settings.speakReactions {
+            say(["Hihi, cócegas!", "Para, hehe!", "Isso faz cócegas!"].randomElement() ?? "Hihi!", emotion: .laugh, listenAfter: false)
+        }
+    }
+
+    private func getAngry() {
+        lastActivity = Date()
+        listener.stop()
+        conversation = false
+        if mode == .sleeping { setMode(.idle) }
+        face.play(.furious)
+        sfx.play(.grr)
+        if robot.isReady && settings.allowMovement && !stayMode { robot.play(.shakeNo) }
+        say(["Ei! Para de cutucar meus olhos!", "Grrr! Assim eu fico bravo!", "Ai! Meus olhos não são botões!"].randomElement() ?? "Ei!",
+            emotion: .furious, listenAfter: false)
     }
 
     private func faceUpdate(_ p: CGPoint?) {

@@ -6,7 +6,7 @@ enum BotMode {
 
 enum Emotion: String, CaseIterable {
     case neutral, happy, laugh, sad, angry, surprised, scared, sleepy, sleeping
-    case thinking, love, curious, confused, listening, annoyed
+    case thinking, love, curious, confused, listening, annoyed, furious
 
     static func from(portuguese s: String) -> Emotion {
         let k = s.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
@@ -23,6 +23,7 @@ enum Emotion: String, CaseIterable {
         case "curioso": return .curious
         case "confuso": return .confused
         case "irritado", "entediado": return .annoyed
+        case "furioso", "muito bravo": return .furious
         default: return .neutral
         }
     }
@@ -117,8 +118,44 @@ extension Emotion {
             e.left = EyeParams(w: 1.05, h: 0.9, topIn: 0.38, topOut: 0.38)
             e.right = e.left
             e.gaze = CGPoint(x: -0.5, y: 0)
+        case .furious:
+            e.left = EyeParams(w: 1.05, h: 0.82, topIn: 0.6, topOut: 0.0, dy: 0.04)
+            e.right = e.left
+            e.tint = RGB(1.0, 0.08, 0.05)
+            e.tintAmount = 1
         }
         return e
+    }
+}
+
+/// Pequenas animações especiais (cenas).
+enum FaceAct {
+    case eat, toast, yawn, sneeze, whistle, dizzy, giggle, furious
+
+    var duration: Double {
+        switch self {
+        case .eat: return 5.0
+        case .toast: return 5.5
+        case .yawn: return 2.6
+        case .sneeze: return 2.2
+        case .whistle: return 4.0
+        case .dizzy: return 3.2
+        case .giggle: return 2.0
+        case .furious: return 4.5
+        }
+    }
+
+    func emotion(at p: Double) -> Emotion {
+        switch self {
+        case .eat: return p < 0.25 ? .surprised : .happy
+        case .toast: return p < 0.3 ? .happy : (p < 0.88 ? .laugh : .happy)
+        case .yawn: return .sleepy
+        case .sneeze: return p < 0.45 ? .surprised : (p < 0.7 ? .annoyed : .happy)
+        case .whistle: return .happy
+        case .dizzy: return .confused
+        case .giggle: return .laugh
+        case .furious: return .furious
+        }
     }
 }
 
@@ -133,6 +170,11 @@ struct FaceFrame {
     var talkAmp: CGFloat
     var dreamSymbol: String
     var dreamAlpha: CGFloat
+    var act: FaceAct?
+    var actPhase: Double
+    var actSymbol: String
+    var chew: CGFloat
+    var shake: CGFloat
     var time: Double
     var mode: BotMode
     var emotion: Emotion
@@ -169,6 +211,22 @@ final class Face {
     private var dreamStart: Date?
     private var nextDream = Date().addingTimeInterval(6)
     private var dreamSymbol = "star.fill"
+    private var act: FaceAct?
+    private var actStart = Date.distantPast
+    private var actSymbol = ""
+
+    /// Toca uma cena especial (comer, brindar, bocejar...).
+    func play(_ a: FaceAct, symbol: String = "") {
+        if mode == .sleeping && a != .furious { return }
+        act = a
+        actStart = Date()
+        actSymbol = symbol
+    }
+
+    var isActing: Bool {
+        guard let a = act else { return false }
+        return Date().timeIntervalSince(actStart) < a.duration
+    }
 
     static let dreamSymbols = ["star.fill", "moon.stars.fill", "fish.fill", "bird.fill", "pawprint.fill", "heart.fill",
                                "cloud.sun.fill", "car.fill", "airplane", "gamecontroller.fill", "leaf.fill",
@@ -191,6 +249,10 @@ final class Face {
     }
 
     var currentEmotion: Emotion {
+        if let a = act {
+            let e = Date().timeIntervalSince(actStart)
+            if e < a.duration { return a.emotion(at: e / a.duration) }
+        }
         if let t = transient, Date() < transientUntil { return t }
         switch mode {
         case .idle: return .neutral
@@ -295,8 +357,26 @@ final class Face {
             nextDream = now.addingTimeInterval(6)
         }
 
+        // Cena especial em andamento
+        var actNow: FaceAct?
+        var phase = 0.0
+        var chew: CGFloat = 0
+        var shake: CGFloat = emo == .furious ? 1 : 0
+        if let a = act {
+            let e = now.timeIntervalSince(actStart)
+            if e < a.duration {
+                actNow = a
+                phase = e / a.duration
+                if a == .eat && phase > 0.28 && phase < 0.8 { chew = CGFloat(abs(sin(elapsed * 16))) }
+                if a == .sneeze && phase > 0.45 && phase < 0.65 { shake = 1 }
+            } else {
+                act = nil
+            }
+        }
+
         return FaceFrame(left: left, right: right, gaze: gaze, blink: blink, color: curColor,
                          heart: heart, talk: talk, talkAmp: amp, dreamSymbol: dreamSymbol, dreamAlpha: dreamAlpha,
+                         act: actNow, actPhase: phase, actSymbol: actSymbol, chew: chew, shake: shake,
                          time: elapsed, mode: mode, emotion: emo)
     }
 }
@@ -312,9 +392,9 @@ enum FaceRenderer {
         let cy = H / 2 - base * 0.08
         let col = Color(red: f.color.r, green: f.color.g, blue: f.color.b)
         let t = f.time
-        let talkScale = 1 - 0.1 * f.talk * f.talkAmp
+        let talkScale = 1 - 0.1 * f.talk * f.talkAmp - 0.22 * f.chew
         let laughDy: CGFloat = f.emotion == .laugh ? CGFloat(sin(t * 18)) * base * 0.03 : 0
-        let gx = f.gaze.x * base * 0.55
+        let gx = f.gaze.x * base * 0.55 + CGFloat(sin(t * 70)) * base * 0.035 * f.shake
         let gy = -f.gaze.y * base * 0.35
         let glow = base * 0.10
         let sides: [CGFloat] = [-1, 1]
@@ -407,6 +487,137 @@ enum FaceRenderer {
 
         if f.dreamAlpha > 0.01 {
             drawDream(f, in: &ctx, cx: cx, cy: cy, base: base, spacing: spacing, col: col)
+        }
+        if let a = f.act {
+            drawAct(a, f, in: &ctx, size: size, cx: cx, cy: cy, base: base, spacing: spacing, col: col)
+        }
+    }
+
+    private static func symbol(_ ctx: GraphicsContext, _ name: String, _ color: Color) -> GraphicsContext.ResolvedImage {
+        var img = ctx.resolve(Image(systemName: name))
+        img.shading = .color(color)
+        return img
+    }
+
+    private static func lerp(_ a: CGPoint, _ b: CGPoint, _ k: Double) -> CGPoint {
+        let t = CGFloat(max(0, min(1, k)))
+        return CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+    }
+
+    private static func ease(_ k: Double) -> Double {
+        let t = max(0, min(1, k))
+        return t * t * (3 - 2 * t)
+    }
+
+    /// Desenha os objetos das cenas: comida, copo do brinde, notas musicais, estrelinhas, fumaça...
+    static func drawAct(_ a: FaceAct, _ f: FaceFrame, in ctx: inout GraphicsContext, size: CGSize,
+                        cx: CGFloat, cy: CGFloat, base: CGFloat, spacing: CGFloat, col: Color) {
+        let p = f.actPhase
+        let t = f.time
+        let mouth = CGPoint(x: cx, y: cy + base * 0.9)
+        switch a {
+        case .eat:
+            let name = f.actSymbol.isEmpty ? "bolt.fill" : f.actSymbol
+            let tint: Color = name.contains("bolt") ? .yellow : (name.contains("carrot") ? .orange : (name.contains("battery") ? .green : .pink))
+            let startP = CGPoint(x: cx + spacing * 1.5, y: size.height + base * 0.6)
+            let pos = lerp(startP, mouth, ease(p / 0.25))
+            var scale: CGFloat = 1
+            if p > 0.3 { scale = 0.67 }
+            if p > 0.45 { scale = 0.4 }
+            if p > 0.6 { scale = 0.18 }
+            if p > 0.75 { scale = 0 }
+            if scale > 0 {
+                let side = base * 0.7 * scale
+                ctx.draw(symbol(ctx, name, tint), in: CGRect(x: pos.x - side / 2, y: pos.y - side / 2, width: side, height: side))
+            }
+            if p > 0.3 && p < 0.9 {
+                for i in 0..<5 {
+                    let k = (t * 1.6 + Double(i) * 0.2).truncatingRemainder(dividingBy: 1)
+                    let x = mouth.x + CGFloat(i - 2) * base * 0.12
+                    let y = mouth.y + CGFloat(k) * base * 0.6
+                    let d = base * 0.025
+                    ctx.fill(Path(ellipseIn: CGRect(x: x - d, y: y - d, width: d * 2, height: d * 2)),
+                             with: .color(tint.opacity(1 - k)))
+                }
+            }
+        case .toast:
+            let name = f.actSymbol.isEmpty ? "wineglass.fill" : f.actSymbol
+            let tint: Color = name.contains("mug") ? Color(red: 1, green: 0.78, blue: 0.2)
+                : (name.contains("cup") ? Color(red: 0.75, green: 0.5, blue: 0.3) : Color(red: 0.85, green: 0.2, blue: 0.4))
+            let startP = CGPoint(x: cx - spacing * 1.4, y: size.height + base * 0.6)
+            let raised = CGPoint(x: cx - base * 0.35, y: cy + base * 0.75)
+            var pos = lerp(startP, raised, ease(p / 0.3))
+            var side = base * 0.8
+            var angle = 0.0
+            if p >= 0.3 && p < 0.45 {
+                let k = (p - 0.3) / 0.15
+                side *= 1 + 0.35 * CGFloat(sin(k * .pi))
+            }
+            if p >= 0.45 && p < 0.88 {
+                angle = -40 * ease((p - 0.45) / 0.12)
+                pos = lerp(raised, CGPoint(x: mouth.x - base * 0.15, y: mouth.y - base * 0.1), ease((p - 0.45) / 0.12))
+            }
+            if p >= 0.88 {
+                pos = lerp(raised, startP, ease((p - 0.88) / 0.12))
+            }
+            var layer = ctx
+            layer.translateBy(x: pos.x, y: pos.y)
+            layer.rotate(by: .degrees(angle))
+            layer.draw(symbol(ctx, name, tint), in: CGRect(x: -side / 2, y: -side / 2, width: side, height: side))
+            if p >= 0.3 && p < 0.5 {
+                let k = (p - 0.3) / 0.2
+                for i in 0..<8 {
+                    let ang = Double(i) / 8 * 2 * .pi
+                    let dist = base * (0.3 + 0.6 * CGFloat(k))
+                    let sp = CGPoint(x: raised.x + CGFloat(cos(ang)) * dist, y: raised.y - base * 0.3 + CGFloat(sin(ang)) * dist)
+                    let s = base * 0.16
+                    ctx.draw(symbol(ctx, "sparkle", Color.yellow.opacity(1 - k)), in: CGRect(x: sp.x - s / 2, y: sp.y - s / 2, width: s, height: s))
+                }
+            }
+        case .yawn:
+            let open = CGFloat(sin(min(1, max(0, (p - 0.1) / 0.7)) * .pi))
+            let h = base * 0.4 * open
+            let w = base * 0.32 * (0.6 + 0.4 * open)
+            if h > 1 {
+                ctx.stroke(Path(ellipseIn: CGRect(x: mouth.x - w / 2, y: mouth.y - h / 2, width: w, height: h)),
+                           with: .color(col.opacity(0.9)), lineWidth: max(2, base * 0.03))
+            }
+        case .sneeze:
+            if p > 0.45 && p < 0.95 {
+                let k = (p - 0.45) / 0.5
+                let txt = Text("Atchim!").font(.system(size: base * (0.25 + 0.15 * CGFloat(min(1, k * 3))), weight: .heavy, design: .rounded))
+                    .foregroundColor(col.opacity(1 - k * 0.8))
+                ctx.draw(txt, at: CGPoint(x: mouth.x + base * 0.6, y: mouth.y - base * 0.1))
+            }
+        case .whistle:
+            for i in 0..<4 {
+                let k = (p * 2.2 - Double(i) * 0.25)
+                guard k > 0 && k < 1 else { continue }
+                let x = mouth.x + base * 0.3 + CGFloat(sin(k * 6 + Double(i))) * base * 0.2 + CGFloat(k) * base * 0.6
+                let y = mouth.y - CGFloat(k) * base * 1.3
+                let s = base * 0.28
+                ctx.draw(symbol(ctx, i % 2 == 0 ? "music.note" : "music.quarternote.3", col.opacity(1 - k)),
+                         in: CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s))
+            }
+        case .dizzy:
+            for i in 0..<4 {
+                let ang = t * 4 + Double(i) * .pi / 2
+                let x = cx + CGFloat(cos(ang)) * base * 1.1
+                let y = cy - base * 0.95 + CGFloat(sin(ang)) * base * 0.22
+                let s = base * 0.2
+                ctx.draw(symbol(ctx, "star.fill", Color.yellow), in: CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s))
+            }
+        case .giggle:
+            break
+        case .furious:
+            for i in 0..<4 {
+                let k = (t * 0.9 + Double(i) * 0.25).truncatingRemainder(dividingBy: 1)
+                let side: CGFloat = i % 2 == 0 ? -1 : 1
+                let x = cx + side * (spacing + base * 0.45) + side * CGFloat(k) * base * 0.3
+                let y = cy - base * 0.7 - CGFloat(k) * base * 0.8
+                let s = base * (0.22 + 0.25 * CGFloat(k))
+                ctx.draw(symbol(ctx, "cloud.fill", Color.white.opacity(0.7 * (1 - k))), in: CGRect(x: x - s / 2, y: y - s / 2, width: s, height: s))
+            }
         }
     }
 
