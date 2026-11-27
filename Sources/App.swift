@@ -231,7 +231,8 @@ struct QuickBar: View {
                 Button("Charadas") { bot.startTalkGame("charadas") }
                 Button("Quiz de perguntas") { bot.startQuiz() }
                 Button("Criar uma história juntos") { bot.startTalkGame("historia") }
-                Button("Pong") { bot.startGame(.pong) }
+                Button("Quebra-blocos (10 fases)") { bot.startGame(.breakout) }
+                Button("Pong (10 fases)") { bot.startGame(.pong) }
                 Button("Chuva de estrelas") { bot.startGame(.stars) }
             } label: {
                 item("gamecontroller", "Jogos", on: false)

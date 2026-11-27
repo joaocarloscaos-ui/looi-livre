@@ -499,7 +499,9 @@ final class Companion: ObservableObject {
         if let home = HomeShortcuts.match(r.home, in: settings.homeShortcuts) ?? settings.homeShortcuts.first(where: { $0 == r.home }) {
             afterSpeech = { [weak self] in self?.runHome(home) }
         }
-        let gameKind: GameKind? = r.game.contains("pong") ? .pong : (r.game.contains("estrela") ? .stars : nil)
+        let gameKind: GameKind? = r.game.contains("pong") ? .pong
+            : (r.game.contains("estrela") ? .stars
+            : ((r.game.contains("bloco") || r.game.contains("breakout")) ? .breakout : nil))
         if let kind = gameKind {
             afterSpeech = { [weak self] in self?.startGame(kind) }
         } else if r.game == "ppt" || r.game.contains("pedra") {
@@ -597,10 +599,16 @@ final class Companion: ObservableObject {
             say("Oba, liberdade!", emotion: .happy, listenAfter: conversation)
             return true
         }
+        if s.contains("breakout") || s.contains("quebra bloco") || s.contains("quebra-bloco") || s.contains("quebrar bloco") {
+            conversation = false
+            afterSpeech = { [weak self] in self?.startGame(.breakout) }
+            say("Quebra-blocos! São 10 fases, cada uma mais rápida. Mexa a cabeça ou arraste o dedo.", emotion: .happy, listenAfter: false)
+            return true
+        }
         if s.contains("pong") {
             conversation = false
             afterSpeech = { [weak self] in self?.startGame(.pong) }
-            say("Vamos jogar Pong! Mexa a cabeça para os lados.", emotion: .happy, listenAfter: false)
+            say("Vamos jogar Pong! São 10 fases, cada uma mais rápida. Mexa a cabeça ou arraste o dedo.", emotion: .happy, listenAfter: false)
             return true
         }
         if s.contains("estrela") && (s.contains("jog") || s.contains("chuva")) {
@@ -1099,13 +1107,29 @@ final class Companion: ObservableObject {
             break
         case .hit:
             gameLine(["Ai, um raio!", "Cuidado!"], now: now)
+        case .brick:
+            sfx.play(.tick, volume: 0.35)
+        case .levelUp(let level):
+            sfx.play(.levelUp)
+            if robot.isReady && settings.allowMovement && !stayMode { robot.play(.wiggle) }
+            lastGameLine = .distantPast
+            gameLine(level == 10 ? ["Última fase! Agora é no máximo da velocidade!"]
+                                 : ["Fase \(level)! Agora mais rápido!", "Passou! Fase \(level), segura essa!", "Boa! Fase \(level)!"], now: now)
+        case .lifeLost(let left):
+            sfx.play(.fail, volume: 0.5)
+            gameLine(left == 1 ? ["Última vida, capricha!"] : ["Ops! Restam \(left) vidas.", "Quase! Ainda tem \(left) vidas."], now: now)
         case .over(let won, let score, let robotScore):
             let text: String
-            if activeGame?.kind == .pong {
-                text = won ? "Você ganhou de \(score) a \(robotScore)! Parabéns!" : "Ganhei de \(robotScore) a \(score)! Quer revanche?"
-            } else {
+            switch activeGame?.kind {
+            case .some(.pong):
+                text = won ? "Você venceu as 10 fases do Pong! Campeão!" : "Fim de jogo! Você chegou até a fase \(score) de 10. Quer tentar de novo?"
+            case .some(.breakout):
+                text = won ? "Incrível! Você quebrou todos os blocos das 10 fases, com \(score) pontos!"
+                           : "Fim de jogo! Você chegou à fase \(robotScore) com \(score) pontos. Bora de novo?"
+            default:
                 text = "Fim de jogo! Você pegou \(score) estrelas!"
             }
+            if won { sfx.play(.win) }
             if robot.isReady && settings.allowMovement && !stayMode { robot.play(won ? .dance : .wiggle) }
             petXP(5)
             say(text, emotion: won ? .happy : .laugh, listenAfter: false)
@@ -1206,7 +1230,7 @@ final class Companion: ObservableObject {
         - timer_segundos: se a pessoa pedir um timer ou cronômetro, a duração em segundos; senão 0.
         - lembrete_texto e lembrete_quando: se a pessoa pedir para ser lembrada de algo, o texto curto do lembrete e a data e hora no formato AAAA-MM-DDTHH:MM:SS (horário local); senão "". Se ela não disser o horário, pergunte.
         - casa: para controlar a casa inteligente, o nome EXATO de um destes atalhos: \(homeList). Senão "".
-        - jogo: "pong", "estrelas", "quiz", "ppt" (pedra, papel e tesoura com a mão na câmera), "memoria" (jogo da memória de cores), "numero" (adivinhe o número), "charadas" ou "historia" (criar uma história juntos) se a pessoa pedir para jogar; senão "".
+        - jogo: "pong" (10 fases), "breakout" (quebra-blocos, 10 fases), "estrelas", "quiz", "ppt" (pedra, papel e tesoura com a mão na câmera), "memoria" (jogo da memória de cores), "numero" (adivinhe o número), "charadas" ou "historia" (criar uma história juntos) se a pessoa pedir para jogar; senão "".
         - Campos opcionais do JSON (inclua só quando precisar): "evento_titulo", "evento_inicio" e "evento_fim" para criar um compromisso na agenda do iPhone (datas AAAA-MM-DDTHH:MM:SS; sem fim = 1 hora); "lista" (nome da lista, ex.: "compras" ou "tarefas"), "lista_adicionar" e "lista_remover" (listas de itens) e "lista_limpar" (true para esvaziar); "alarme_quando" para o despertador (AAAA-MM-DDTHH:MM:SS); "modo": "ingles", "sair_ingles", "foco", "parar_foco", "vigia", "parar_vigia", "crianca", "sair_crianca", "foto", "bom_dia" ou "boa_noite".
         - Despertador: se a pessoa pedir para ser acordada num horário, use "alarme_quando" (você toca um alarme, dança e acende o farol).
         - Se vier uma imagem, ela é o que a sua câmera frontal está vendo agora.
