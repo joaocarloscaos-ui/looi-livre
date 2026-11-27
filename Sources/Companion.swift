@@ -105,7 +105,7 @@ final class Companion: ObservableObject {
         voice.pitch = Float(settings.voicePitch)
         let name = settings.robotName.trimmingCharacters(in: .whitespaces)
         listener.wakeNames = WakeWord.names(for: name)
-        listener.contextual = ["Ok Looi", "Looi"] + (name.isEmpty ? [] : ["Ok \(name)", name])
+        listener.contextual = ["Hey Looi", "Ei Looi", "Ok Looi", "Looi"] + (name.isEmpty ? [] : ["Hey \(name)", "Ok \(name)", name])
         if settings.wakeWord != wakeOn {
             wakeOn = settings.wakeWord
             if wakeOn {
@@ -341,17 +341,32 @@ final class Companion: ObservableObject {
             say("Tá bom. Boa soneca pra mim!", emotion: .sleepy, listenAfter: false)
             return true
         }
-        if s.contains("luz") && (s.contains("acend") || s.contains("liga")) && !s.contains("desliga") {
+        let isLight = s.contains("luz") || s.contains("farol") || s.contains("lanterna")
+        if isLight && (s.contains("acend") || s.contains("liga")) && !s.contains("desliga") {
+            guard robot.isReady else { sayBodyOffline(); return true }
             robot.setLight(true)
-            say("Luz acesa!", emotion: .happy, listenAfter: conversation)
+            say("Farol aceso!", emotion: .happy, listenAfter: conversation)
             return true
         }
-        if s.contains("luz") && (s.contains("apag") || s.contains("desliga")) {
+        if isLight && (s.contains("apag") || s.contains("desliga")) {
+            guard robot.isReady else { sayBodyOffline(); return true }
             robot.setLight(false)
-            say("Luz apagada.", emotion: .neutral, listenAfter: conversation)
+            say("Farol apagado.", emotion: .neutral, listenAfter: conversation)
+            return true
+        }
+        if s.contains("explor") || s.contains("passear") || s.contains("passeia") {
+            guard robot.isReady else { sayBodyOffline(); return true }
+            robot.explore()
+            conversation = false
+            say("Oba! Vou explorar a mesa.", emotion: .happy, listenAfter: false)
             return true
         }
         return false
+    }
+
+    private func sayBodyOffline() {
+        say("Meu corpo ainda não está conectado. Feche o app oficial do LOOI, ligue o robô e toque em Conectar no controle.",
+            emotion: .sad, listenAfter: false)
     }
 
     static func isGoodbye(_ t: String) -> Bool {
@@ -515,8 +530,9 @@ final class Companion: ObservableObject {
         - Fale sempre em português do Brasil, de forma natural e curta (1 a 3 frases), como numa conversa falada. Sem emojis, sem markdown, sem listas.
         - Responda SOMENTE com um JSON válido, neste formato: {"fala": "...", "emocao": "...", "acao": "...", "luz": "...", "lembrar": "..."}
         - emocao: neutro, feliz, rindo, triste, bravo, surpreso, assustado, sonolento, pensativo, apaixonado, curioso, confuso ou irritado.
-        - acao: nenhuma, sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
-        - luz: ligar, desligar ou manter (a lanterna da frente do corpo).
+        - acao: nenhuma, explorar (andar sozinho pela mesa por uns 45 segundos), sim, nao, olhar_em_volta, dancar, rebolar, girar, frente, tras, olhar_cima, olhar_baixo ou animado. Use movimentos com moderação.
+        - luz: ligar, desligar ou manter (o farol/lanterna da frente do corpo).
+        - Se o corpo estiver desconectado, você não consegue se mexer nem acender o farol: diga isso e peça para a pessoa abrir o controle e tocar em Conectar.
         - lembrar: um fato curto e importante sobre a pessoa para guardar na memória (ex.: aniversário, gosto, plano), ou "" se não houver nada novo.
         - Se vier uma imagem, ela é o que a sua câmera frontal está vendo agora.
         - Você não tem acesso à internet nem a outros aplicativos; se não souber algo atual, diga isso com bom humor.

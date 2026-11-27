@@ -18,12 +18,13 @@ enum LooiEvent {
 
 /// Gestos montados só com comandos já confirmados pela comunidade (andar/virar e cabeça).
 enum LooiGesture: String, CaseIterable, Identifiable {
-    case nod, shakeNo, lookAround, dance, wiggle, spin, forward, back, lookUp, lookDown, excited, rest, center
+    case explore, nod, shakeNo, lookAround, dance, wiggle, spin, forward, back, lookUp, lookDown, excited, rest, center
 
     var id: String { rawValue }
 
     var label: String {
         switch self {
+        case .explore: return "Explorar a mesa"
         case .nod: return "Sim"
         case .shakeNo: return "Não"
         case .lookAround: return "Olhar em volta"
@@ -45,6 +46,7 @@ enum LooiGesture: String, CaseIterable, Identifiable {
             .folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
             .replacingOccurrences(of: " ", with: "_")
         switch a {
+        case "explorar", "explorar_mesa", "explorar_a_mesa", "passear": return .explore
         case "sim", "acenar", "concordar": return .nod
         case "nao", "negar": return .shakeNo
         case "olhar_em_volta", "olhar_ao_redor": return .lookAround
@@ -61,6 +63,13 @@ enum LooiGesture: String, CaseIterable, Identifiable {
     }
 }
 
+/// Aparelho Bluetooth encontrado na busca (para conectar manualmente).
+struct NearbyDevice: Identifiable, Equatable {
+    let id: UUID
+    let name: String
+    var rssi: Int
+}
+
 /// Conexão Bluetooth com a base do LOOI.
 /// Protocolo baseado nos projetos abertos da comunidade (andrey-tut/LOOI-Robot, Dan1el0sky/Looi-Robot,
 /// lazybodybuilder/Looi e SOOPERCHARGE). Movimento: FED0 [velocidade, giro] repetido continuamente.
@@ -75,6 +84,9 @@ final class LooiRobot: NSObject, ObservableObject {
     @Published private(set) var lightOn = false
     @Published private(set) var lastPacket = ""
     @Published private(set) var characteristicsList = ""
+    @Published private(set) var log: [String] = []
+    @Published private(set) var nearby: [NearbyDevice] = []
+    @Published private(set) var isExploring = false
 
     var onEvent: ((LooiEvent) -> Void)?
     var maxSpeed = 50
@@ -109,6 +121,12 @@ final class LooiRobot: NSObject, ObservableObject {
     private var readyAt: Date?
     private var usedVariant = 1
     private var lastDebugPublish = Date.distantPast
+    private var discovered: [UUID: CBPeripheral] = [:]
+    private var listScanUntil = Date.distantPast
+    private var exploreTimer: Timer?
+    private var exploreUntil = Date.distantPast
+    private var exploreStep = 0 // 0 frente, 1 ré, 2 girando
+    private var exploreStepUntil = Date.distantPast
 
     private static let mainService = CBUUID(string: "00FF")
     private let variantKey = "looi.handshakeVariant"
@@ -137,6 +155,42 @@ final class LooiRobot: NSObject, ObservableObject {
         }
     }
 
+    func addLog(_ text: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        var l = log
+        l.append("\(f.string(from: Date())) \(text)")
+        if l.count > 14 { l.removeFirst(l.count - 14) }
+        log = l
+    }
+
+    /// Procura aparelhos Bluetooth por 12 s e mostra a lista (para conectar manualmente).
+    func scanNearby() {
+        guard central.state == .poweredOn else {
+            addLog("Bluetooth não está ligado/permitido")
+            return
+        }
+        nearby = []
+        listScanUntil = Date().addingTimeInterval(12)
+        addLog("Procurando aparelhos por perto…")
+        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12.2) { [weak self] in
+            guard let self = self else { return }
+            if self.link != .searching { self.central.stopScan() }
+            self.addLog("Busca terminou: \(self.nearby.count) aparelho(s) com nome")
+        }
+    }
+
+    func connectManually(_ id: UUID) {
+        guard let p = discovered[id] ?? central.retrievePeripherals(withIdentifiers: [id]).first else { return }
+        wantConnected = true
+        if let current = peripheral, current.state != .disconnected, current.identifier != id {
+            central.cancelPeripheralConnection(current)
+        }
+        addLog("Conectando manualmente em \(p.name ?? "aparelho")")
+        attach(p)
+    }
+
     private func startConnecting() {
         guard central.state == .poweredOn else { return }
         if let p = peripheral, p.state != .disconnected { return }
@@ -144,13 +198,15 @@ final class LooiRobot: NSObject, ObservableObject {
 
         // Se o iPhone já estiver ligado ao robô (ex.: outro app), reaproveita a conexão.
         let already = central.retrieveConnectedPeripherals(withServices: [Self.mainService])
-        if let p = already.first(where: { ($0.name ?? "").uppercased().contains("LOOI") }) ?? already.first {
+        if let p = already.first(where: { ($0.name ?? "").uppercased().contains("LOOI") }) {
+            addLog("O iPhone já estava ligado ao \(p.name ?? "LOOI"); reaproveitando")
             attach(p)
             return
         }
 
         link = .searching
         status = "Procurando o LOOI…"
+        addLog("Procurando o LOOI…")
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         scanTimer?.invalidate()
         scanTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
@@ -158,6 +214,7 @@ final class LooiRobot: NSObject, ObservableObject {
             self.central.stopScan()
             self.link = .idle
             self.status = "Não achei o LOOI. Feche o app oficial e ligue o robô."
+            self.addLog("Não achei nenhum aparelho com LOOI no nome em 20 s")
             DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
                 guard let self = self, self.wantConnected, self.link == .idle else { return }
                 self.startConnecting()
@@ -188,6 +245,7 @@ final class LooiRobot: NSObject, ObservableObject {
         link = central.state == .poweredOn ? .idle : .bluetoothOff
         status = "Desconectado"
         if wasReady { onEvent?(.disconnected) }
+        stopExplore()
         if wantConnected && handshakeMode == 0 && quickDrop {
             // Caiu logo depois de conectar: tenta o outro tipo de aperto de mão na próxima vez.
             let next = usedVariant == 1 ? 2 : 1
@@ -211,8 +269,10 @@ final class LooiRobot: NSObject, ObservableObject {
 
     private func beginSession() {
         guard let p = peripheral else { return }
+        addLog("Canais encontrados: \(chars.keys.sorted().map { $0.uppercased() }.joined(separator: " "))")
         guard chars["fed0"] != nil else {
             status = "Esse aparelho não parece um LOOI"
+            addLog("Não tem o canal de movimento FED0: não parece um LOOI")
             central.cancelPeripheralConnection(p)
             return
         }
@@ -229,6 +289,7 @@ final class LooiRobot: NSObject, ObservableObject {
         }
         if variant == 2 && chars["fef0"] == nil { variant = 1 }
         usedVariant = variant
+        addLog(variant == 2 ? "Aperto de mão: com horário" : "Aperto de mão: clássico")
 
         if variant == 2 {
             // Variante "com horário" (lazybodybuilder/Looi): assina notificações, FEDA 03 → FEF0 hora → FEDA 81 01.
@@ -286,6 +347,7 @@ final class LooiRobot: NSObject, ObservableObject {
         link = .ready
         readyAt = Date()
         status = "Conectado"
+        addLog("Pronto! Corpo conectado")
         startTimers()
         readBattery()
         onEvent?(.connected)
@@ -340,10 +402,8 @@ final class LooiRobot: NSObject, ObservableObject {
             s = 0
             t = 0
         }
-        if s > 0 {
-            let obstacle = now.timeIntervalSince(frontDistanceAt) < 0.6 && (frontDistance.map { $0 > 0 && $0 < 45 } ?? false)
-            if !cliffOK || obstacle { s = 0 }
-        }
+        if s > 0 && frontBlocked { s = 0 }
+        if s < 0 && cliff.count >= 4 && (cliff[2] == 0 || cliff[3] == 0) { s = 0 }
         let isZero = s == 0 && t == 0
         // Parado: manda "00 00" a cada 250 ms para manter a conexão viva.
         if isZero && lastSentZero && tickCount % 5 != 0 { return }
@@ -381,6 +441,75 @@ final class LooiRobot: NSObject, ObservableObject {
         speed = 0
         turn = 0
         motionDeadline = .distantPast
+        stopExplore()
+    }
+
+    // MARK: Explorar a mesa
+
+    /// Anda sozinho pela mesa: vai para frente, e na beirada ou obstáculo dá ré e vira.
+    func explore(for seconds: TimeInterval = 45) {
+        guard isReady else { return }
+        stop()
+        exploreUntil = Date().addingTimeInterval(seconds)
+        exploreStep = 0
+        exploreStepUntil = Date().addingTimeInterval(Double.random(in: 2...4))
+        isExploring = true
+        setHead(min(255, headCenter + 25))
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.exploreTick() }
+        RunLoop.main.add(t, forMode: .common)
+        exploreTimer = t
+        addLog("Explorando a mesa por \(Int(seconds)) s")
+    }
+
+    func stopExplore() {
+        exploreTimer?.invalidate()
+        exploreTimer = nil
+        if isExploring {
+            isExploring = false
+            speed = 0
+            turn = 0
+            setHead(headCenter)
+        }
+    }
+
+    private var frontBlocked: Bool {
+        let obstacle = Date().timeIntervalSince(frontDistanceAt) < 0.6 && (frontDistance.map { $0 > 0 && $0 < 45 } ?? false)
+        return !cliffOK || obstacle
+    }
+
+    private func exploreTick() {
+        let now = Date()
+        guard isReady, isExploring, now < exploreUntil, !isLifted else {
+            stopExplore()
+            return
+        }
+        switch exploreStep {
+        case 0:
+            if frontBlocked {
+                exploreStep = 1
+                exploreStepUntil = now.addingTimeInterval(0.5)
+                move(speed: -28, turn: 0, for: 0.5)
+            } else if now > exploreStepUntil {
+                exploreStep = 2
+                let d = Double.random(in: 0.4...1.0)
+                exploreStepUntil = now.addingTimeInterval(d)
+                move(speed: 0, turn: Bool.random() ? 42 : -42, for: d)
+            } else {
+                move(speed: 30, turn: 0, for: 0.3)
+            }
+        case 1:
+            if now > exploreStepUntil {
+                exploreStep = 2
+                let d = Double.random(in: 0.6...1.2)
+                exploreStepUntil = now.addingTimeInterval(d)
+                move(speed: 0, turn: Bool.random() ? 45 : -45, for: d)
+            }
+        default:
+            if now > exploreStepUntil {
+                exploreStep = 0
+                exploreStepUntil = now.addingTimeInterval(Double.random(in: 1.5...4))
+            }
+        }
     }
 
     /// 0 = cabeça para cima, 255 = para baixo.
@@ -395,6 +524,11 @@ final class LooiRobot: NSObject, ObservableObject {
 
     func play(_ g: LooiGesture) {
         guard isReady else { return }
+        if g == .explore {
+            explore()
+            return
+        }
+        stopExplore()
         gestureToken += 1
         let token = gestureToken
         let c = headCenter
@@ -459,6 +593,8 @@ final class LooiRobot: NSObject, ObservableObject {
             head(min(255, c + 90), after: 0)
         case .center:
             head(c, after: 0)
+        case .explore:
+            break
         }
 
         var t: TimeInterval = 0
@@ -531,7 +667,7 @@ final class LooiRobot: NSObject, ObservableObject {
             onEvent?(.putDown)
         } else if !allZero && !cliffOK && wasOK && moving {
             if speed > 0 { speed = 0 }
-            onEvent?(.edge)
+            if !isExploring { onEvent?(.edge) }
         }
     }
 }
@@ -550,9 +686,11 @@ extension LooiRobot: CBCentralManagerDelegate {
         case .poweredOff:
             link = .bluetoothOff
             status = "Bluetooth desligado"
+            addLog("Bluetooth do iPhone está desligado")
         case .unauthorized:
             link = .unauthorized
             status = "Permita o Bluetooth para o Looi Livre nos Ajustes do iPhone"
+            addLog("Sem permissão de Bluetooth")
         default:
             break
         }
@@ -561,22 +699,39 @@ extension LooiRobot: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
         let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+        if !name.isEmpty {
+            discovered[peripheral.identifier] = peripheral
+            if Date() < listScanUntil || link == .searching {
+                var list = nearby
+                if let i = list.firstIndex(where: { $0.id == peripheral.identifier }) {
+                    list[i].rssi = RSSI.intValue
+                } else {
+                    list.append(NearbyDevice(id: peripheral.identifier, name: name, rssi: RSSI.intValue))
+                }
+                nearby = list.sorted { $0.rssi > $1.rssi }
+            }
+        }
         guard name.uppercased().contains("LOOI"), link == .searching else { return }
+        addLog("Achei \(name) (sinal \(RSSI.intValue))")
         attach(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         status = "Preparando…"
+        addLog("Conectou no Bluetooth; lendo os canais…")
         sessionToken += 1
         chars.removeAll()
         peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        addLog("Falhou ao conectar: \(error?.localizedDescription ?? "sem detalhes")")
         handleDrop()
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        let secs = readyAt.map { Int(Date().timeIntervalSince($0)) }
+        addLog("Desconectou\(secs.map { " depois de \($0) s" } ?? "")\(error.map { ": \($0.localizedDescription)" } ?? "")")
         handleDrop()
     }
 }

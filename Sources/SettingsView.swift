@@ -96,11 +96,11 @@ struct SettingsView: View {
 
     private var wakeSection: some View {
         Section {
-            Toggle("Ativar quando eu disser \"Ok \(wakeName)\"", isOn: $s.wakeWord)
+            Toggle("Ativar quando eu disser \"Hey \(wakeName)\"", isOn: $s.wakeWord)
             if s.wakeWord {
                 WakeDiagnostics(listener: bot.listener)
                 Text(bot.listener.worksOffline
-                     ? "Seu iPhone reconhece português sem internet: o que ele ouve fica no aparelho até você dizer \"Ok \(wakeName)\"."
+                     ? "Seu iPhone reconhece português sem internet: o que ele ouve fica no aparelho até você dizer \"Hey \(wakeName)\"."
                      : "Seu iPhone usa o reconhecimento de voz da Apple pela internet enquanto espera a frase.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
@@ -108,7 +108,7 @@ struct SettingsView: View {
         } header: {
             Text("Ativação por voz")
         } footer: {
-            Text("Você pode falar tudo junto, por exemplo: \"Ok \(wakeName), que horas são?\". Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone. Isso é normal.")
+            Text("Também aceita \"Ok \(wakeName)\" e \"Ei \(wakeName)\". Você pode falar tudo junto: \"Hey \(wakeName), que horas são?\". Para testar, fale a frase com esta tela aberta e veja em \"Ouvindo agora\" como o iPhone escreveu. Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone; isso é normal.")
         }
     }
 
@@ -221,8 +221,8 @@ struct SettingsView: View {
 
     private var helpSection: some View {
         Section("Como usar") {
-            Text("Diga \"Ok \(wakeName)\" ou toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
-            Text("Diga \"para\" para ele parar de andar, \"acende a luz\", \"apaga a luz\" ou \"vai dormir\".")
+            Text("Diga \"Hey \(wakeName)\" ou toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
+            Text("Diga \"explorar a mesa\", \"para\", \"acende o farol\", \"apaga o farol\" ou \"vai dormir\".")
             Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo.")
         }
         .font(.footnote)

@@ -45,7 +45,7 @@ struct ControlView: View {
             robot.debugEnabled = true
         }
         .onDisappear {
-            robot.stop()
+            if !robot.isExploring { robot.stop() }
             robot.debugEnabled = false
         }
     }
@@ -69,6 +69,11 @@ struct ControlView: View {
             }
             .font(.caption)
             .foregroundColor(.secondary)
+            if robot.isExploring {
+                Text("Explorando a mesa… toque em PARAR para interromper.")
+                    .font(.caption)
+                    .foregroundColor(.green)
+            }
             if !robot.isReady {
                 Text("Dica: feche o app oficial do LOOI (arraste para cima na lista de apps) e ligue o robô.")
                     .font(.caption)
@@ -149,13 +154,44 @@ struct ControlView: View {
     }
 
     private var debugCard: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Diagnóstico").font(.caption.bold())
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Diagnóstico da conexão").font(.subheadline.bold())
+            VStack(alignment: .leading, spacing: 2) {
+                if robot.log.isEmpty {
+                    Text("Nada registrado ainda.")
+                }
+                ForEach(Array(robot.log.enumerated()), id: \.offset) { item in
+                    Text(item.element)
+                }
+            }
+            .font(.caption2.monospaced())
+            .foregroundColor(.secondary)
             Text("Último sensor: \(robot.lastPacket.isEmpty ? "—" : robot.lastPacket)")
-            Text("Canais: \(robot.characteristicsList.isEmpty ? "—" : robot.characteristicsList)")
+                .font(.caption2.monospaced())
+                .foregroundColor(.secondary)
+
+            Button {
+                robot.scanNearby()
+            } label: {
+                Label("Procurar aparelhos Bluetooth", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            .buttonStyle(.bordered)
+
+            ForEach(robot.nearby) { d in
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(d.name).font(.footnote.bold())
+                        Text("Sinal \(d.rssi)").font(.caption2).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button("Conectar") { robot.connectManually(d.id) }
+                        .buttonStyle(.bordered)
+                        .font(.caption)
+                }
+            }
         }
-        .font(.caption2.monospaced())
-        .foregroundColor(.secondary)
+        .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.gray.opacity(0.15)))
     }
 }

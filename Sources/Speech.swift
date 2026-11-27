@@ -16,8 +16,9 @@ enum AudioSessionHelper {
 /// Detecta a frase de ativação ("Ok Looi") num texto transcrito.
 /// Aceita vários jeitos de o iPhone escrever "Looi": Lui, Luí, Lói, Louie, Lu, Lo...
 enum WakeWord {
-    static let prefixes = ["ok", "okay", "okey", "okei", "oke", "okai", "oquei", "oque", "o k", "ei", "hey", "oi", "ola", "e ai"]
-    static let mergedPrefixes = ["okay", "okey", "okei", "oquei", "ok"]
+    static let prefixes = ["hey", "ei", "hei", "rei", "rey", "ey", "hay", "e", "ok", "okay", "okey", "okei", "oke", "okai",
+                           "oquei", "oque", "o k", "oi", "ola", "e ai"]
+    static let mergedPrefixes = ["okay", "okey", "okei", "oquei", "ok", "hey", "hei", "rei", "ei"]
     static let looiVariants = ["looi", "lui", "luy", "loui", "louie", "louis", "luis", "luiz", "lue", "loi", "loy",
                                "lu i", "loo i", "lo i", "lu e", "lo e", "lo y"]
     /// Aceitos sozinhos quando são a primeira palavra ouvida (o iPhone às vezes "come" o "Ok").
@@ -110,7 +111,7 @@ final class Listener: ObservableObject {
     var onWake: (() -> Void)?
 
     var wakeNames: [String] = WakeWord.looiVariants
-    var contextual: [String] = ["Ok Looi", "Looi"]
+    var contextual: [String] = ["Hey Looi", "Ei Looi", "Ok Looi", "Looi"]
 
     var worksOffline: Bool { recognizer?.supportsOnDeviceRecognition ?? false }
 

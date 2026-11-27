@@ -157,7 +157,7 @@ struct CaptionBar: View {
             if !bot.caption.isEmpty { return bot.caption }
             if listener.isWaiting {
                 let n = settings.robotName.trimmingCharacters(in: .whitespaces)
-                return "Diga \"Ok \(n.isEmpty ? "Looi" : n)\" ou toque na tela"
+                return "Diga \"Hey \(n.isEmpty ? "Looi" : n)\" ou toque na tela"
             }
             return "Toque na tela para conversar"
         }
