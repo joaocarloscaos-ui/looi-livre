@@ -5,7 +5,8 @@ App próprio para o robô **LOOI** (TangibleFuture), sem mensalidade. Ele roda n
 ## O que ele faz
 
 - **Rosto animado:** olhos com brilho que piscam, olham em volta e seguem o seu rosto pela câmera frontal. São 14 expressões (feliz, rindo, triste, bravo, surpreso, assustado, sonolento, dormindo, pensativo, apaixonado, curioso, confuso, ouvindo e irritado).
-- **Conversa por voz em português:** toque no rosto e fale. O iPhone transcreve, a IA responde e o iPhone fala a resposta.
+- **Ativação por voz:** diga "Ok Looi" (ou "Ok, Looi, que horas são?" de uma vez). Ele fica esperando a frase o tempo todo, usando o reconhecimento de voz do próprio iPhone.
+- **Conversa por voz em português:** diga "Ok Looi" ou toque no rosto e fale. O iPhone transcreve, a IA responde e o iPhone fala a resposta.
 - **IA com a sua chave:** Google Gemini (tem faixa grátis) ou OpenAI (paga por uso).
 - **Corpo:** anda, gira, mexe a cabeça e liga a lanterna pelo Bluetooth. A IA escolhe gestos que combinam com o que está falando.
 - **Sensores:** reage quando você toca nos lados ou na frente, quando é levantado e quando chega na beirada da mesa. Na beirada ele para sozinho.

@@ -154,7 +154,12 @@ struct CaptionBar: View {
             return ""
         case .idle:
             if settings.currentKey.isEmpty { return "Toque na engrenagem para colocar a chave da IA" }
-            return bot.caption.isEmpty ? "Toque na tela para conversar" : ""
+            if !bot.caption.isEmpty { return bot.caption }
+            if listener.isWaiting {
+                let n = settings.robotName.trimmingCharacters(in: .whitespaces)
+                return "Diga \"Ok \(n.isEmpty ? "Looi" : n)\" ou toque na tela"
+            }
+            return "Toque na tela para conversar"
         }
     }
 }

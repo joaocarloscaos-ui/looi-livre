@@ -41,7 +41,7 @@ Se aparecer "modelo não encontrado", troque o nome do modelo por um dos que apa
 1. **Feche o app oficial do LOOI** (arraste para cima na lista de apps abertos). Ele prende o Bluetooth do robô.
 2. Ligue o robô e encaixe o iPhone **deitado (na horizontal)**.
 3. Abra o Looi Livre. A bolinha verde no canto mostra que ele conectou.
-4. **Toque no rosto** para conversar.
+4. Diga **"Ok Looi"** ou **toque no rosto** para conversar.
 
 ## Problemas comuns
 

@@ -40,6 +40,9 @@ final class Companion: ObservableObject {
     private var bag = Set<AnyCancellable>()
     private var permissionsOK = false
     private var trackerOn = false
+    private var wakeOn = false
+    private var appActive = true
+    private var stickyCaption = false
     private var started = false
 
     init(settings: AppSettings) {
@@ -58,6 +61,7 @@ final class Companion: ObservableObject {
         listener.onError = { [weak self] m in self?.say(m, emotion: .confused, listenAfter: false) }
         voice.onFinish = { [weak self] in self?.finishedSpeaking() }
         tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
+        listener.onWake = { [weak self] in self?.wakeHeard() }
 
         applySettings()
         settings.objectWillChange
@@ -74,10 +78,13 @@ final class Companion: ObservableObject {
     func sceneActive(_ active: Bool) {
         guard started else { return }
         if active {
+            appActive = true
             robot.connect()
             if trackerOn { tracker.start() }
             lastActivity = Date()
+            resumeWake()
         } else {
+            appActive = false
             listener.stop()
             voice.stop()
             robot.stop()
@@ -96,6 +103,17 @@ final class Companion: ObservableObject {
         voice.voiceId = settings.voiceId
         voice.rate = Float(settings.voiceRate)
         voice.pitch = Float(settings.voicePitch)
+        let name = settings.robotName.trimmingCharacters(in: .whitespaces)
+        listener.wakeNames = WakeWord.names(for: name)
+        listener.contextual = ["Ok Looi", "Looi"] + (name.isEmpty ? [] : ["Ok \(name)", name])
+        if settings.wakeWord != wakeOn {
+            wakeOn = settings.wakeWord
+            if wakeOn {
+                ensurePermissions { [weak self] _ in self?.resumeWake() }
+            } else if listener.isWaiting {
+                listener.stop()
+            }
+        }
         if settings.faceTracking != trackerOn {
             trackerOn = settings.faceTracking
             if trackerOn {
@@ -110,6 +128,43 @@ final class Companion: ObservableObject {
     private func setMode(_ m: BotMode) {
         mode = m
         face.mode = m
+        if m == .idle || m == .sleeping {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self = self, self.mode == m else { return }
+                self.resumeWake()
+            }
+        }
+    }
+
+    // MARK: "Ok Looi"
+
+    private func ensurePermissions(_ done: @escaping (Bool) -> Void) {
+        if permissionsOK {
+            done(true)
+            return
+        }
+        Listener.requestPermissions { [weak self] ok in
+            self?.permissionsOK = ok
+            done(ok)
+        }
+    }
+
+    /// Volta a esperar a frase de ativação quando o robô está parado ou dormindo.
+    private func resumeWake() {
+        guard settings.wakeWord, permissionsOK, appActive,
+              mode == .idle || mode == .sleeping,
+              !listener.isListening, !listener.isWaiting, !voice.isSpeaking else { return }
+        listener.startWake()
+    }
+
+    private func wakeHeard() {
+        lastActivity = Date()
+        if mode == .sleeping && robot.isReady { robot.play(.center) }
+        conversation = true
+        stickyCaption = false
+        caption = ""
+        face.show(.surprised, for: 0.35)
+        setMode(.listening)
     }
 
     // MARK: Interação
@@ -148,9 +203,8 @@ final class Companion: ObservableObject {
             return
         }
         guard permissionsOK else {
-            Listener.requestPermissions { [weak self] ok in
+            ensurePermissions { [weak self] ok in
                 guard let self = self else { return }
-                self.permissionsOK = ok
                 if ok {
                     self.startListening()
                 } else {
@@ -161,6 +215,7 @@ final class Companion: ObservableObject {
             }
             return
         }
+        stickyCaption = false
         caption = ""
         setMode(.listening)
         listener.start(noSpeechTimeout: 8)
@@ -210,6 +265,7 @@ final class Companion: ObservableObject {
                 self.conversation = false
                 self.say(spoken, emotion: .confused, listenAfter: false)
                 self.caption = error.localizedDescription
+                self.stickyCaption = true
             }
         }
     }
@@ -258,6 +314,7 @@ final class Companion: ObservableObject {
             }
         } else {
             let e = face.speakingEmotion
+            if !stickyCaption { caption = "" }
             setMode(.idle)
             if e != .neutral && e != .confused { face.show(e, for: 1.2) }
         }

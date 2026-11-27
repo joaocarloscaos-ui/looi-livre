@@ -14,6 +14,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 aiSection
+                wakeSection
                 robotSection
                 Section("Personalidade") {
                     TextEditor(text: $s.personality)
@@ -85,6 +86,28 @@ struct SettingsView: View {
             Text("Inteligência artificial")
         } footer: {
             Text("A chave fica guardada só neste iPhone. O Gemini tem uma faixa gratuita com limites; a OpenAI cobra por uso (defina um limite de gasto no site dela).")
+        }
+    }
+
+    private var wakeName: String {
+        let n = s.robotName.trimmingCharacters(in: .whitespaces)
+        return n.isEmpty ? "Looi" : n
+    }
+
+    private var wakeSection: some View {
+        Section {
+            Toggle("Ativar quando eu disser \"Ok \(wakeName)\"", isOn: $s.wakeWord)
+            if s.wakeWord {
+                Text(bot.listener.worksOffline
+                     ? "Seu iPhone reconhece português sem internet: o que ele ouve fica no aparelho até você dizer \"Ok \(wakeName)\"."
+                     : "Seu iPhone usa o reconhecimento de voz da Apple pela internet enquanto espera a frase.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+        } header: {
+            Text("Ativação por voz")
+        } footer: {
+            Text("Você pode falar tudo junto, por exemplo: \"Ok \(wakeName), que horas são?\". Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone. Isso é normal.")
         }
     }
 
@@ -197,7 +220,7 @@ struct SettingsView: View {
 
     private var helpSection: some View {
         Section("Como usar") {
-            Text("Toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
+            Text("Diga \"Ok \(wakeName)\" ou toque no rosto para conversar. Ele continua ouvindo depois de responder; fique em silêncio ou diga \"tchau\" para encerrar.")
             Text("Diga \"para\" para ele parar de andar, \"acende a luz\", \"apaga a luz\" ou \"vai dormir\".")
             Text("Toque nos lados do corpo para fazer carinho. Toque na tela para acordá-lo.")
         }

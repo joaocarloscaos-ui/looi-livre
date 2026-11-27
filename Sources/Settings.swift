@@ -123,6 +123,7 @@ final class AppSettings: ObservableObject {
 
     @Published var eyeColor: EyeColor { didSet { d.set(eyeColor.rawValue, forKey: "eyeColor") } }
     @Published var speakReactions: Bool { didSet { d.set(speakReactions, forKey: "speakReactions") } }
+    @Published var wakeWord: Bool { didSet { d.set(wakeWord, forKey: "wakeWord") } }
     @Published var sleepMinutes: Double { didSet { d.set(sleepMinutes, forKey: "sleepMinutes") } }
 
     @Published var faceTracking: Bool { didSet { d.set(faceTracking, forKey: "faceTracking") } }
@@ -155,6 +156,7 @@ final class AppSettings: ObservableObject {
 
         eyeColor = EyeColor(rawValue: d.string(forKey: "eyeColor") ?? "") ?? .ciano
         speakReactions = d.object(forKey: "speakReactions") as? Bool ?? true
+        wakeWord = d.object(forKey: "wakeWord") as? Bool ?? true
         sleepMinutes = d.object(forKey: "sleepMinutes") as? Double ?? 5
 
         faceTracking = d.object(forKey: "faceTracking") as? Bool ?? true

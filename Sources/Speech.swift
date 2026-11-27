@@ -7,20 +7,83 @@ enum AudioSessionHelper {
     static func activate() throws {
         let s = AVAudioSession.sharedInstance()
         if s.category != .playAndRecord || !s.categoryOptions.contains(.defaultToSpeaker) {
-            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .duckOthers])
+            try s.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .mixWithOthers])
         }
         try s.setActive(true)
     }
 }
 
-/// Ouve você em português (reconhecimento de voz do próprio iPhone, grátis).
+/// Detecta a frase de ativação ("Ok Looi") num texto transcrito.
+enum WakeWord {
+    static let prefixes = ["ok", "okay", "okey", "oquei", "oque", "o k", "ei", "hey", "oi", "ola", "e ai"]
+    static let looiVariants = ["looi", "lui", "luy", "loui", "louie", "louis", "luis", "luiz", "lue", "lu i", "loo i", "lo i", "lu e"]
+
+    static func normalize(_ s: String) -> String {
+        let folded = s.lowercased().folding(options: .diacriticInsensitive, locale: Locale(identifier: "pt_BR"))
+        let chars: [Character] = folded.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) ? Character($0) : " " }
+        return String(chars).split(separator: " ").joined(separator: " ")
+    }
+
+    static func names(for robotName: String) -> [String] {
+        var list = looiVariants
+        let custom = normalize(robotName)
+        if !custom.isEmpty && !list.contains(custom) { list.append(custom) }
+        return list
+    }
+
+    /// Se o texto tiver "Ok <nome>", devolve o que veio depois (pode ser vazio). Se não tiver, devolve nil.
+    static func remainder(in transcript: String, names: [String]) -> String? {
+        let words = transcript.split(separator: " ").map(String.init)
+        var tokens: [(text: String, word: Int)] = []
+        for (i, w) in words.enumerated() {
+            for t in normalize(w).split(separator: " ") {
+                tokens.append((text: String(t), word: i))
+            }
+        }
+        let prefixSeqs = prefixes.map { $0.split(separator: " ").map(String.init) }
+        let nameSeqs = names.map { $0.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
+
+        var lastWord: Int?
+        var i = 0
+        while i < tokens.count {
+            for p in prefixSeqs where matches(tokens, at: i, p) {
+                let j = i + p.count
+                for n in nameSeqs where matches(tokens, at: j, n) {
+                    lastWord = tokens[j + n.count - 1].word
+                }
+            }
+            i += 1
+        }
+        guard let w = lastWord else { return nil }
+        let rest = words.suffix(from: w + 1).joined(separator: " ")
+        return rest.trimmingCharacters(in: CharacterSet(charactersIn: ",.!?;:-").union(.whitespaces))
+    }
+
+    private static func matches(_ tokens: [(text: String, word: Int)], at i: Int, _ seq: [String]) -> Bool {
+        guard i >= 0, i + seq.count <= tokens.count else { return false }
+        for k in 0..<seq.count where tokens[i + k].text != seq[k] { return false }
+        return true
+    }
+}
+
+/// Ouve você em português com o reconhecimento de voz do próprio iPhone.
+/// Dois modos: esperando a frase de ativação ("Ok Looi") e ouvindo um pedido.
 final class Listener: ObservableObject {
     @Published private(set) var isListening = false
+    @Published private(set) var isWaiting = false
     @Published private(set) var partial = ""
 
     var onFinal: ((String) -> Void)?
     var onNothing: (() -> Void)?
     var onError: ((String) -> Void)?
+    var onWake: (() -> Void)?
+
+    var wakeNames: [String] = WakeWord.looiVariants
+    var contextual: [String] = ["Ok Looi", "Looi"]
+
+    var worksOffline: Bool { recognizer?.supportsOnDeviceRecognition ?? false }
+
+    private enum Purpose { case wake, command }
 
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "pt-BR"))
     private let engine = AVAudioEngine()
@@ -28,9 +91,13 @@ final class Listener: ObservableObject {
     private var task: SFSpeechRecognitionTask?
     private var silenceTimer: Timer?
     private var noSpeechTimer: Timer?
+    private var recycleTimer: Timer?
+    private var purpose: Purpose = .command
+    private var fromWake = false
     private var session = 0
     private var text = ""
     private var tapInstalled = false
+    private var wakeErrors = 0
 
     static func requestPermissions(_ done: @escaping (Bool) -> Void) {
         SFSpeechRecognizer.requestAuthorization { status in
@@ -44,10 +111,24 @@ final class Listener: ObservableObject {
         }
     }
 
+    /// Fica esperando "Ok Looi" (sem limite de tempo).
+    func startWake() {
+        begin(.wake, noSpeechTimeout: 0)
+    }
+
+    /// Ouve um pedido agora (depois de tocar na tela).
     func start(noSpeechTimeout: TimeInterval) {
+        begin(.command, noSpeechTimeout: noSpeechTimeout)
+    }
+
+    private func begin(_ p: Purpose, noSpeechTimeout: TimeInterval) {
         stop()
         guard let recognizer = recognizer, recognizer.isAvailable else {
-            onError?("O reconhecimento de voz não está disponível agora. Confira a internet.")
+            if p == .command {
+                onError?("O reconhecimento de voz não está disponível agora. Confira a internet.")
+            } else {
+                scheduleWakeRetry(after: 5)
+            }
             return
         }
         do {
@@ -55,13 +136,14 @@ final class Listener: ObservableObject {
             let req = SFSpeechAudioBufferRecognitionRequest()
             req.shouldReportPartialResults = true
             req.addsPunctuation = true
+            req.contextualStrings = contextual
             if recognizer.supportsOnDeviceRecognition {
                 req.requiresOnDeviceRecognition = true
             }
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
             guard format.sampleRate > 0, format.channelCount > 0 else {
-                onError?("O microfone não está disponível.")
+                if p == .command { onError?("O microfone não está disponível.") } else { scheduleWakeRetry(after: 3) }
                 return
             }
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
@@ -72,43 +154,107 @@ final class Listener: ObservableObject {
             try engine.start()
 
             request = req
+            purpose = p
+            fromWake = false
             session += 1
             let my = session
             text = ""
             partial = ""
-            isListening = true
+            isListening = p == .command
+            isWaiting = p == .wake
 
             task = recognizer.recognitionTask(with: req) { [weak self] result, error in
                 DispatchQueue.main.async {
-                    guard let self = self, self.session == my, self.isListening else { return }
-                    if let r = result {
-                        let t = r.bestTranscription.formattedString
-                        if t != self.text {
-                            self.text = t
-                            self.partial = t
-                            self.noSpeechTimer?.invalidate()
-                            self.armSilence()
-                        }
-                        if r.isFinal { self.finish() }
-                    } else if error != nil {
-                        if self.text.isEmpty {
-                            self.stop()
-                            self.onNothing?()
-                        } else {
-                            self.finish()
-                        }
-                    }
+                    self?.handle(result: result, error: error, session: my)
                 }
             }
 
-            noSpeechTimer = Timer.scheduledTimer(withTimeInterval: noSpeechTimeout, repeats: false) { [weak self] _ in
-                guard let self = self, self.session == my, self.text.isEmpty else { return }
-                self.stop()
-                self.onNothing?()
+            if p == .command {
+                armNoSpeech(noSpeechTimeout)
+            } else {
+                // Recomeça de tempos em tempos para o texto não crescer sem fim.
+                let limit: TimeInterval = recognizer.supportsOnDeviceRecognition ? 120 : 50
+                recycleTimer = Timer.scheduledTimer(withTimeInterval: limit, repeats: false) { [weak self] _ in
+                    guard let self = self, self.session == my, self.purpose == .wake else { return }
+                    self.startWake()
+                }
             }
         } catch {
             stop()
-            onError?("Não consegui abrir o microfone.")
+            if p == .command {
+                onError?("Não consegui abrir o microfone.")
+            } else {
+                scheduleWakeRetry(after: 3)
+            }
+        }
+    }
+
+    private func handle(result: SFSpeechRecognitionResult?, error: Error?, session my: Int) {
+        guard session == my else { return }
+        if let r = result {
+            let full = r.bestTranscription.formattedString
+            switch purpose {
+            case .wake:
+                wakeErrors = 0
+                if let rest = WakeWord.remainder(in: full, names: wakeNames) {
+                    // Ouviu "Ok Looi": passa a ouvir o pedido na mesma gravação.
+                    purpose = .command
+                    fromWake = true
+                    recycleTimer?.invalidate()
+                    isWaiting = false
+                    isListening = true
+                    text = rest
+                    partial = rest
+                    onWake?()
+                    if rest.isEmpty { armNoSpeech(7) } else { armSilence() }
+                } else if r.isFinal || full.count > 250 {
+                    startWake()
+                }
+            case .command:
+                var t = full
+                if fromWake { t = WakeWord.remainder(in: full, names: wakeNames) ?? text }
+                if t != text {
+                    text = t
+                    partial = t
+                    if !t.isEmpty {
+                        noSpeechTimer?.invalidate()
+                        armSilence()
+                    }
+                }
+                if r.isFinal { finish() }
+            }
+        } else if error != nil {
+            switch purpose {
+            case .wake:
+                wakeErrors += 1
+                scheduleWakeRetry(after: wakeErrors > 3 ? 5 : 0.5)
+            case .command:
+                if text.isEmpty {
+                    stop()
+                    onNothing?()
+                } else {
+                    finish()
+                }
+            }
+        }
+    }
+
+    private func scheduleWakeRetry(after delay: TimeInterval) {
+        stop()
+        let my = session
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self, self.session == my else { return }
+            self.startWake()
+        }
+    }
+
+    private func armNoSpeech(_ timeout: TimeInterval) {
+        noSpeechTimer?.invalidate()
+        let my = session
+        noSpeechTimer = Timer.scheduledTimer(withTimeInterval: max(2, timeout), repeats: false) { [weak self] _ in
+            guard let self = self, self.session == my, self.text.isEmpty else { return }
+            self.stop()
+            self.onNothing?()
         }
     }
 
@@ -135,6 +281,7 @@ final class Listener: ObservableObject {
         session += 1
         silenceTimer?.invalidate()
         noSpeechTimer?.invalidate()
+        recycleTimer?.invalidate()
         if engine.isRunning { engine.stop() }
         if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
@@ -145,6 +292,7 @@ final class Listener: ObservableObject {
         request = nil
         task = nil
         if isListening { isListening = false }
+        if isWaiting { isWaiting = false }
     }
 }
 
