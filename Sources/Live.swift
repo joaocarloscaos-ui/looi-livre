@@ -140,17 +140,49 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: Conexão
 
+    static let variants = 4
+
+    /// Ordem das tentativas: começa pela combinação que funcionou da última vez.
+    private func plan(_ n: Int) -> (model: String, variant: Int) {
+        var list: [(String, Int)] = []
+        let d = UserDefaults.standard
+        if let m = d.string(forKey: "live.okModel"), models.contains(m) {
+            list.append((m, d.integer(forKey: "live.okVariant")))
+        }
+        for m in models {
+            for v in 0..<LiveSession.variants where !list.contains(where: { $0.0 == m && $0.1 == v }) {
+                list.append((m, v))
+            }
+        }
+        let p = list[min(n, list.count - 1)]
+        return (p.0, p.1)
+    }
+
+    private var totalPlans: Int { models.count * LiveSession.variants }
+    private var currentModel = ""
+    private(set) var failures: [String] = []
+
+    /// Como conectou (para mostrar nos Ajustes).
+    var connectedInfo: String {
+        let kind = ["completo", "completo (formato novo)", "simplificado", "básico (sem funções)"][min(variant, 3)]
+        return "\(currentModel), modo \(kind)"
+    }
+
     private func connect() {
         guard !closed else { return }
-        let model = models[min(attempt / 3, models.count - 1)]
-        variant = attempt % 3
+        let p = plan(attempt)
+        let model = p.model
+        currentModel = model
+        variant = p.variant
         let k = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? key
         guard let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=\(k)") else {
             finish("Endereço inválido")
             return
         }
         let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
+        // A conexão fica parada esperando o "Hey Looi": não pode cair por inatividade.
+        cfg.timeoutIntervalForRequest = 3600
+        cfg.timeoutIntervalForResource = 24 * 3600
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         urlSession = s
         let task = s.webSocketTask(with: url)
@@ -169,41 +201,57 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
 
     private func retryOrFail(_ reason: String) {
         guard !closed, !isReady else { return }
+        failures.append("\(currentModel) v\(variant): \(reason)")
         ws?.cancel(with: .normalClosure, reason: nil)
         ws = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
         attempt += 1
-        if attempt < models.count * 3 {
+        if attempt < totalPlans {
             connect()
         } else {
-            finish(reason)
+            // Mostra o primeiro motivo (o mais completo) e o último.
+            let first = failures.first ?? reason
+            finish(failures.count > 1 && first != reason ? "\(first) | último: \(reason)" : reason)
         }
     }
 
-    /// Variantes do pedido inicial (o formato mudou entre versões do Gemini Live).
+    /// Variantes do pedido inicial, da mais completa para a mais simples:
+    /// 0 = completo (generationConfig), 1 = completo no formato novo (campos direto no setup),
+    /// 2 = simplificado (só funções do robô, sem pesquisa, voz e ajuste de pausa), 3 = básico (só conversa).
     private func setupMessage(model: String, variant: Int) -> [String: Any] {
         var setup: [String: Any] = ["model": "models/\(model)"]
-        let speech: [String: Any] = variant == 1
-            ? ["voiceConfig": ["voice": voice]]
-            : ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
-        if variant == 2 {
+        let speech: [String: Any] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
+        switch variant {
+        case 0:
+            setup["generationConfig"] = ["responseModalities": ["AUDIO"], "speechConfig": speech]
+        case 1:
             setup["responseModalities"] = ["AUDIO"]
             setup["speechConfig"] = speech
-        } else {
-            setup["generationConfig"] = ["responseModalities": ["AUDIO"], "speechConfig": speech]
+        default:
+            setup["responseModalities"] = ["AUDIO"]
         }
-        setup["systemInstruction"] = ["parts": [["text": system]]]
-        if !tools.isEmpty { setup["tools"] = tools }
-        setup["inputAudioTranscription"] = [String: Any]()
-        setup["outputAudioTranscription"] = [String: Any]()
-        setup["realtimeInputConfig"] = [
-            "automaticActivityDetection": [
-                "silenceDurationMs": 500,
-                "prefixPaddingMs": 200,
-                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH"
+        var text = system
+        if variant == 3 { text += "\n(Nesta conversa você não tem funções: só converse, sem dizer que vai usar funções.)" }
+        setup["systemInstruction"] = ["parts": [["text": text]]]
+        if variant <= 1 && !tools.isEmpty {
+            setup["tools"] = tools
+        } else if variant == 2 {
+            let onlyFunctions = tools.filter { $0["functionDeclarations"] != nil }
+            if !onlyFunctions.isEmpty { setup["tools"] = onlyFunctions }
+        }
+        if variant <= 2 {
+            setup["inputAudioTranscription"] = [String: Any]()
+            setup["outputAudioTranscription"] = [String: Any]()
+        }
+        if variant <= 1 {
+            setup["realtimeInputConfig"] = [
+                "automaticActivityDetection": [
+                    "silenceDurationMs": 500,
+                    "prefixPaddingMs": 200
+                ]
             ]
-        ]
+        }
         return ["setup": setup]
     }
 
@@ -218,10 +266,11 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
             guard let self = self, task === self.ws else { return }
             switch result {
             case .failure(let e):
-                let reason = self.closeReason ?? e.localizedDescription
-                DispatchQueue.main.async {
+                // Espera um instante: o motivo real (mandado pelo Google) chega junto do fechamento.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    let reason = self.closeText(task) ?? self.closeReason ?? self.httpText(task) ?? e.localizedDescription
                     if self.isReady {
-                        self.finish(self.closeReason)
+                        self.finish(self.closeText(task) ?? self.closeReason)
                     } else {
                         self.retryOrFail(reason)
                     }
@@ -241,6 +290,27 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// Motivo que o servidor mandou ao fechar.
+    private func closeText(_ task: URLSessionWebSocketTask) -> String? {
+        guard task.closeCode != .invalid else { return nil }
+        if let r = task.closeReason, let s = String(data: r, encoding: .utf8), !s.isEmpty {
+            return "Gemini: \(s) (código \(task.closeCode.rawValue))"
+        }
+        return "Gemini fechou a conexão (código \(task.closeCode.rawValue))"
+    }
+
+    /// Resposta HTTP quando o servidor recusou a conexão.
+    private func httpText(_ task: URLSessionWebSocketTask) -> String? {
+        guard let h = task.response as? HTTPURLResponse, h.statusCode != 101 else { return nil }
+        switch h.statusCode {
+        case 400: return "Gemini recusou o pedido (HTTP 400)"
+        case 401, 403: return "A chave do Gemini não tem acesso à conversa ao vivo (HTTP \(h.statusCode))"
+        case 404: return "Endereço da conversa ao vivo não encontrado (HTTP 404)"
+        case 429: return "Limite de uso do Gemini atingido (HTTP 429)"
+        default: return "Gemini respondeu HTTP \(h.statusCode)"
+        }
+    }
+
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
         if let r = reason, let s = String(data: r, encoding: .utf8), !s.isEmpty {
@@ -256,6 +326,8 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         guard !closed else { return }
         if json["setupComplete"] != nil {
             isReady = true
+            UserDefaults.standard.set(currentModel, forKey: "live.okModel")
+            UserDefaults.standard.set(variant, forKey: "live.okVariant")
             if activated { flushPending() }
             onEvent?(.ready)
             return

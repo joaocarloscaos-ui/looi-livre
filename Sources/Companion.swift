@@ -2804,7 +2804,7 @@ extension Companion {
         case .ready:
             warmFailures = 0
             liveWarmReady = true
-            liveStatus = "Conversa ao vivo pronta (conexão aberta)."
+            liveStatus = "Conversa ao vivo funcionando: \(s.connectedInfo) (conexão aberta, esperando).
         case .closed(let error):
             let wasReady = s.isReady
             warmLive = nil
@@ -2821,7 +2821,7 @@ extension Companion {
                 warmFailures += 1
                 if let err = error {
                     liveStatus = "A conversa ao vivo não conectou: \(err)"
-                    if warmFailures >= 3 {
+                    if warmFailures >= 2 {
                         liveFailed = true
                         liveStatus += " Estou usando o modo normal."
                     }
@@ -2902,7 +2902,7 @@ extension Companion {
         lastActivity = Date()
         switch e {
         case .ready:
-            liveStatus = "Conversa ao vivo funcionando" + (s.echoCancel ? " (com cancelamento de eco)." : ".")
+            liveStatus = "Conversa ao vivo funcionando: \(s.connectedInfo)" + (s.echoCancel ? ", com cancelamento de eco." : ".")
         case .userText(let t):
             liveUser = t
             caption = t
@@ -2972,7 +2972,9 @@ extension Companion {
     private func fn(_ name: String, _ description: String, _ props: [String: [String: Any]] = [:], required: [String] = []) -> [String: Any] {
         var d: [String: Any] = ["name": name, "description": description]
         if !props.isEmpty {
-            d["parameters"] = ["type": "OBJECT", "properties": props, "required": required]
+            var params: [String: Any] = ["type": "OBJECT", "properties": props]
+            if !required.isEmpty { params["required"] = required }
+            d["parameters"] = params
         }
         return d
     }
