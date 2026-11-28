@@ -2804,7 +2804,7 @@ extension Companion {
         case .ready:
             warmFailures = 0
             liveWarmReady = true
-            liveStatus = "Conversa ao vivo funcionando: \(s.connectedInfo) (conexão aberta, esperando).
+            liveStatus = "Conversa ao vivo funcionando: \(s.connectedInfo) (conexão aberta, esperando)."
         case .closed(let error):
             let wasReady = s.isReady
             warmLive = nil

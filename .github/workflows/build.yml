@@ -38,7 +38,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             build 2>&1 | tee build.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)" || true
-          test -d build/Build/Products/Release-iphoneos/LooiLivre.app
+          test -f build/Build/Products/Release-iphoneos/LooiLivre.app/LooiLivre
 
       - name: Mostrar erros (se houver)
         if: failure()
