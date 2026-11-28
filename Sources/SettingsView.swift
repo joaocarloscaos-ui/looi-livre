@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var telegramStatus = ""
     @State private var telegramBusy = false
     @State private var smartStatus = ""
+    @State private var showTraining = false
 
     private let voices = Voice.portugueseVoices()
 
@@ -44,6 +45,10 @@ struct SettingsView: View {
                 helpSection
             }
             .navigationTitle("Ajustes")
+            .sheet(isPresented: $showTraining) {
+                WakeTrainingView(bot: bot, listener: bot.listener)
+                    .environmentObject(s)
+            }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -64,12 +69,13 @@ struct SettingsView: View {
                 SecureField("Cole aqui a chave do Gemini", text: $s.geminiKey)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                HStack {
-                    Text("Modelo")
-                    TextField("gemini-3.5-flash-lite", text: $s.geminiModel)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Picker("Cérebro", selection: $s.geminiModel) {
+                    Text("Rápido (3.5 Flash-Lite)").tag("gemini-3.5-flash-lite")
+                    Text("Esperto (3.8 Flash) — recomendado").tag("gemini-3.8-flash")
+                    Text("Máximo (Gemini 4 Argon) — mais lento").tag("gemini-4-argon")
+                    if !["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon"].contains(s.geminiModel) {
+                        Text(s.geminiModel).tag(s.geminiModel)
+                    }
                 }
                 Link("Pegar chave grátis no Google AI Studio", destination: URL(string: "https://aistudio.google.com/apikey")!)
             } else {
@@ -123,12 +129,12 @@ struct SettingsView: View {
         Section {
             Toggle("Conversa ao vivo (ouve direto e responde na hora)", isOn: $s.liveMode)
             if s.liveMode {
-                HStack {
-                    Text("Modelo ao vivo")
-                    TextField("gemini-3.8-live", text: $s.liveModel)
-                        .multilineTextAlignment(.trailing)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                Picker("Cérebro ao vivo", selection: $s.liveModel) {
+                    Text("Rápido (3.8 Live)").tag("gemini-3.8-live")
+                    Text("Pensa mais (3.8 Live Extended Thinking)").tag("gemini-3.8-live-extended-thinking")
+                    if !["gemini-3.8-live", "gemini-3.8-live-extended-thinking"].contains(s.liveModel) {
+                        Text(s.liveModel).tag(s.liveModel)
+                    }
                 }
                 if !bot.liveStatus.isEmpty {
                     Text(bot.liveStatus).font(.footnote)
@@ -150,8 +156,18 @@ struct SettingsView: View {
 
     private var wakeSection: some View {
         Section {
-            Toggle("Ativar quando eu disser \"Hey \(wakeName)\"", isOn: $s.wakeWord)
+            Toggle("Ativar quando eu disser \"\(wakeName)\"", isOn: $s.wakeWord)
             if s.wakeWord {
+                Button("🎙️ Treinar o nome com a minha voz") { showTraining = true }
+                if !s.wakeVariants.isEmpty {
+                    HStack {
+                        Text("Aprendido: " + s.wakeVariants.joined(separator: ", "))
+                            .font(.footnote)
+                        Spacer()
+                        Button("Apagar") { s.wakeVariants = [] }
+                            .font(.footnote)
+                    }
+                }
                 WakeDiagnostics(listener: bot.listener)
                 Text(bot.listener.worksOffline
                      ? "Seu iPhone reconhece português sem internet: o que ele ouve fica no aparelho até você dizer \"Hey \(wakeName)\"."
@@ -162,7 +178,7 @@ struct SettingsView: View {
         } header: {
             Text("Ativação por voz")
         } footer: {
-            Text("Também aceita \"Ei \(wakeName)\" e só \"\(wakeName)\". Se aparecer \"Siri and Dictation are disabled\", ative o Ditado: Ajustes do iPhone > Geral > Teclado > Ativar Ditado (a Siri pode continuar desligada). Você pode falar tudo junto: \"Hey \(wakeName), que horas são?\". Para testar, fale a frase com esta tela aberta e veja em \"Ouvindo agora\" como o iPhone escreveu. Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone; isso é normal.")
+            Text("Chame só \"\(wakeName)\", sem \"Ok\" nem \"Ei\" na frente, para não acordar o Google Home. Treine o nome com a sua voz: o app aprende como o iPhone escreve o seu jeito de falar. Dica: se quiser, troque o nome do robô (em Robô) por uma palavra comum em português, como \"Robô\" ou \"Jarvis\", que o iPhone entende de primeira. Se aparecer \"Siri and Dictation are disabled\", ative o Ditado: Ajustes do iPhone > Geral > Teclado > Ativar Ditado (a Siri pode continuar desligada). Você pode falar tudo junto: \"Hey \(wakeName), que horas são?\". Para testar, fale a frase com esta tela aberta e veja em \"Ouvindo agora\" como o iPhone escreveu. Enquanto ele espera, a bolinha laranja do microfone fica acesa no topo do iPhone; isso é normal.")
         }
     }
 
@@ -182,7 +198,13 @@ struct SettingsView: View {
                 }
             }
             Toggle("Falar quando eu tocar nele", isOn: $s.speakReactions)
-            Toggle("Reações espontâneas (bocejar, espirrar, assobiar…)", isOn: $s.spontaneous)
+            Toggle("Animações de espera (olhar em volta, bocejar…)", isOn: $s.spontaneous)
+            Picker("Vida própria (puxar assunto sozinho)", selection: $s.autonomy) {
+                Text("Desligada").tag(0)
+                Text("Pouca (~40 min)").tag(1)
+                Text("Normal (~20 min)").tag(2)
+                Text("Bastante (~10 min)").tag(3)
+            }
             Toggle("Efeitos sonoros", isOn: $s.soundEffects)
             Toggle("Reagir aos sons (música, palmas, risadas, cachorro, campainha…)", isOn: $s.soundReactions)
             Toggle("Bichinho virtual (energia, felicidade e nível)", isOn: $s.petMode)
@@ -599,5 +621,67 @@ struct VoiceStatus: View {
                 .font(.footnote)
                 .foregroundColor(voice.lastInfo.hasPrefix("Voz do Gemini") ? .green : .orange)
         }
+    }
+}
+
+/// Treino: você fala o nome algumas vezes e o app aprende como o iPhone escreve a sua voz.
+struct WakeTrainingView: View {
+    @ObservedObject var bot: Companion
+    @ObservedObject var listener: Listener
+    @EnvironmentObject var s: AppSettings
+    @Environment(\.dismiss) private var dismiss
+
+    private var name: String { s.robotName.trimmingCharacters(in: .whitespaces).isEmpty ? "Looi" : s.robotName }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("Fale só \"\(name)\", do jeito que você vai chamar, cada vez que o microfone abrir. São 5 vezes.")
+                    if bot.trainingActive {
+                        HStack {
+                            Image(systemName: bot.trainingListening ? "mic.fill" : "mic")
+                                .foregroundColor(bot.trainingListening ? .red : .secondary)
+                            Text(bot.trainingListening ? "Ouvindo… fale \"\(name)\"" : "Aguarde…")
+                            Spacer()
+                            Text("\(bot.trainingSamples.count)/5").bold()
+                        }
+                        if bot.trainingListening && !listener.partial.isEmpty {
+                            Text("Ouvindo: \(listener.partial)").font(.footnote).foregroundColor(.secondary)
+                        }
+                    } else {
+                        Button("Começar") { bot.beginWakeTraining() }
+                    }
+                }
+                if !bot.trainingSamples.isEmpty {
+                    Section("O iPhone escreveu") {
+                        ForEach(Array(bot.trainingSamples.enumerated()), id: \.offset) { _, t in
+                            Text(t)
+                        }
+                    }
+                    Section {
+                        Text(bot.trainingWords.isEmpty ? "Nada útil ainda." : "Vou aprender: " + bot.trainingWords.joined(separator: ", "))
+                        Button("Salvar o que aprendi") {
+                            bot.finishWakeTraining(save: true)
+                            dismiss()
+                        }
+                        .disabled(bot.trainingWords.isEmpty)
+                    } footer: {
+                        Text("Depois de salvar, quando o iPhone escrever qualquer uma dessas palavras, o robô entende que você chamou.")
+                    }
+                }
+            }
+            .navigationTitle("Treinar o nome")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancelar") {
+                        bot.finishWakeTraining(save: false)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .interactiveDismissDisabled(bot.trainingActive)
     }
 }

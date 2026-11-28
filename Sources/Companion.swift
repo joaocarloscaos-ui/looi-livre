@@ -62,6 +62,15 @@ final class Companion: ObservableObject {
     private var warmBackoff: TimeInterval = 0
     private var nextWarmAt = Date.distantPast
     @Published private(set) var liveWarmReady = false
+    // Treino do nome
+    @Published private(set) var trainingActive = false
+    @Published private(set) var trainingSamples: [String] = []
+    @Published private(set) var trainingListening = false
+    // Vida própria
+    private var lastAutonomy = Date()
+    private var autonomyLines: [String] = []
+    private var autonomyBusy = false
+    private var labelSeen: [String: (first: Date, last: Date)] = [:]
     private var homeSyncWork: DispatchWorkItem?
 
     @Published private(set) var mode: BotMode = .idle
@@ -232,6 +241,10 @@ final class Companion: ObservableObject {
         tracker.setSmile(settings.smileMirror)
         sound.setEnabled(settings.soundReactions || guardOn)
         listener.fallbackAvailable = !settings.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var learned = Set(settings.wakeVariants.map { WakeWord.normalize($0) }.filter { $0.count >= 2 })
+        let custom = WakeWord.normalize(settings.robotName)
+        if custom.count >= 3 && custom != "looi" { learned.insert(custom) }
+        WakeWord.learned = learned
         updateTheme()
         if home.key != settings.tuyaKey {
             home.key = settings.tuyaKey
@@ -304,7 +317,7 @@ final class Companion: ObservableObject {
 
     /// Volta a esperar a frase de ativação quando o robô está parado ou dormindo.
     private func resumeWake() {
-        guard settings.wakeWord, permissionsOK, appActive, !listener.forceRecord,
+        guard settings.wakeWord, permissionsOK, appActive, !listener.forceRecord, !trainingActive,
               mode == .idle || mode == .sleeping,
               !listener.isListening, !listener.isWaiting, !voice.isSpeaking else { return }
         listener.startWake()
@@ -408,6 +421,10 @@ final class Companion: ObservableObject {
     }
 
     private func nothingHeard() {
+        if trainingActive {
+            trainingSample("")
+            return
+        }
         guard live == nil else { return }
         conversation = false
         caption = ""
@@ -415,6 +432,10 @@ final class Companion: ObservableObject {
     }
 
     private func heard(_ text: String) {
+        if trainingActive {
+            trainingSample(text)
+            return
+        }
         lastActivity = Date()
         lastUserText = text
         caption = text
@@ -802,17 +823,8 @@ final class Companion: ObservableObject {
         }
         if quiet { return }
         if now >= nextIdleMove {
-            nextIdleMove = now.addingTimeInterval(Double.random(in: 30...80))
-            let canMove = settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady
-            let roll = Int.random(in: 0..<12)
-            if settings.spontaneous && roll < 6 {
-                spontaneousAct()
-            } else {
-                face.show([Emotion.curious, .happy, .thinking, .surprised].randomElement() ?? .happy, for: 2.2)
-                if canMove {
-                    robot.play([LooiGesture.lookAround, .lookUp, .wiggle, .nod, .lookDown].randomElement() ?? .lookAround)
-                }
-            }
+            nextIdleMove = now.addingTimeInterval(Double.random(in: 40...110))
+            if settings.spontaneous { idleLife() }
         }
     }
 
@@ -929,17 +941,30 @@ final class Companion: ObservableObject {
         let now = Date()
         guard settings.foodReactions, mode == .idle, activeGame == nil, rps == nil, simon == nil, !quiet, !face.isActing,
               now.timeIntervalSince(lastFaceSeen) < 3 else { return }
-        drinkHits = drinkHits.filter { now.timeIntervalSince($0) < 6 }
-        foodHits = foodHits.filter { now.timeIntervalSince($0) < 6 }
-        if let d = labels.first(where: { Companion.isDrink($0.0) && $0.1 >= 0.35 }) {
+        // Só reage a algo que ACABOU de aparecer (uma caneca parada na mesa não conta).
+        for (label, conf) in labels where conf >= 0.3 {
+            if let seen = labelSeen[label], now.timeIntervalSince(seen.last) < 20 {
+                labelSeen[label] = (first: seen.first, last: now)
+            } else {
+                labelSeen[label] = (first: now, last: now)
+            }
+        }
+        labelSeen = labelSeen.filter { now.timeIntervalSince($0.value.last) < 60 }
+        func isNew(_ l: String) -> Bool {
+            guard let s = labelSeen[l] else { return false }
+            return now.timeIntervalSince(s.first) < 15
+        }
+        drinkHits = drinkHits.filter { now.timeIntervalSince($0) < 8 }
+        foodHits = foodHits.filter { now.timeIntervalSince($0) < 8 }
+        if let d = labels.first(where: { Companion.isDrink($0.0) && $0.1 >= 0.6 && isNew($0.0) }) {
             drinkHits.append(now)
-            if drinkHits.count >= 2 && now.timeIntervalSince(lastToast) > 240 {
+            if drinkHits.count >= 3 && now.timeIntervalSince(lastToast) > 1800 {
                 drinkHits = []
                 doToast(d.0)
             }
-        } else if let f = labels.first(where: { Companion.isFood($0.0) && $0.1 >= 0.35 }) {
+        } else if let f = labels.first(where: { Companion.isFood($0.0) && $0.1 >= 0.6 && isNew($0.0) }) {
             foodHits.append(now)
-            if foodHits.count >= 2 && now.timeIntervalSince(lastMeal) > 240 {
+            if foodHits.count >= 3 && now.timeIntervalSince(lastMeal) > 1800 {
                 foodHits = []
                 doEat(f.0)
             }
@@ -1586,6 +1611,7 @@ extension Companion {
     // MARK: Relógio de minuto (bichinho, agenda, tema)
 
     private func minuteTick(_ now: Date) {
+        autonomyTick(now)
         if settings.petMode {
             pet.tick(awake: mode != .sleeping, charging: robot.charging)
             petNeeds(now)
@@ -3193,6 +3219,220 @@ extension Companion {
             reply(ok)
         default:
             reply(["ok": false, "motivo": "função desconhecida"])
+        }
+    }
+}
+
+// MARK: - 3.8: treino do nome, vida própria e animações calmas
+
+extension Companion {
+    /// Animações de quem está esperando: olhar em volta, curiosidade, cochilo... quase sempre em silêncio.
+    private func idleLife() {
+        let canMove = settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && robot.isReady
+        let h = Calendar.current.component(.hour, from: Date())
+        let sleepy = h >= 22 || h < 7 || (settings.petMode && pet.energy < 30)
+        if sleepy && Double.random(in: 0...1) < 0.25 {
+            face.play(.yawn)
+            if canMove { robot.play(.lookUp) }
+            return
+        }
+        switch Int.random(in: 0..<10) {
+        case 0...3:
+            glance()
+        case 4:
+            face.show(.curious, for: 2.5)
+            glance()
+        case 5:
+            face.show(.happy, for: 2)
+        case 6:
+            face.show(.thinking, for: 2.5)
+            glance()
+        case 7:
+            if canMove {
+                robot.play([LooiGesture.lookAround, .lookUp, .lookDown, .nod].randomElement() ?? .lookAround)
+            } else {
+                glance()
+            }
+        case 8:
+            if Double.random(in: 0...1) < 0.3 {
+                face.play(.whistle)
+                if settings.soundEffects && Double.random(in: 0...1) < 0.3 { sfx.play(.whistle, volume: 0.35) }
+            } else {
+                glance()
+            }
+        default:
+            if Double.random(in: 0...1) < 0.15 { face.play(.giggle) } else { glance() }
+        }
+    }
+
+    /// Os olhos passeiam pela sala.
+    private func glance() {
+        guard !faceVisible else {
+            face.show(.happy, for: 1.5)
+            return
+        }
+        let n = Int.random(in: 1...3)
+        for i in 0..<n {
+            let p = CGPoint(x: CGFloat.random(in: -0.8...0.8), y: CGFloat.random(in: -0.4...0.3))
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 1.1) { [weak self] in
+                guard let self = self, !self.faceVisible, self.mode == .idle else { return }
+                self.face.look(p)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(n) * 1.1 + 0.8) { [weak self] in
+            guard let self = self, !self.faceVisible else { return }
+            self.face.look(nil)
+        }
+    }
+
+    // MARK: Treino do nome com a sua voz
+
+    func beginWakeTraining() {
+        endLive()
+        listener.stop()
+        voice.stop()
+        afterSpeech = nil
+        conversation = false
+        trainingSamples = []
+        trainingActive = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.trainingListen() }
+    }
+
+    func trainingListen() {
+        guard trainingActive, trainingSamples.count < 5 else { return }
+        guard permissionsOK else {
+            ensurePermissions { [weak self] ok in if ok { self?.trainingListen() } }
+            return
+        }
+        trainingListening = true
+        setMode(.listening)
+        listener.start(noSpeechTimeout: 5)
+    }
+
+    private func trainingSample(_ text: String) {
+        trainingListening = false
+        setMode(.idle)
+        trainingSamples.append(text.isEmpty ? "(não ouvi)" : text)
+        if trainingSamples.count < 5 {
+            sfx.play(.tick, volume: 0.3, force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.trainingListen() }
+        } else {
+            sfx.play(.levelUp, volume: 0.5, force: true)
+        }
+    }
+
+    /// Palavras que o iPhone escreveu quando você falou o nome.
+    var trainingWords: [String] {
+        let stop: Set<String> = ["oi", "ei", "hey", "hei", "ok", "okay", "e", "a", "o", "ai", "ah", "eh", "de", "que", "nao", "sim",
+                                 "um", "uma", "the", "hi", "hello", "ola", "ouvi", "isso", "esse", "essa", "ta", "to", "eu", "voce"]
+        var out: [String] = []
+        for sample in trainingSamples where sample != "(não ouvi)" {
+            for w in WakeWord.normalize(sample).split(separator: " ").map(String.init)
+            where w.count >= 2 && !stop.contains(w) && !out.contains(w) {
+                out.append(w)
+            }
+        }
+        return out
+    }
+
+    func finishWakeTraining(save: Bool) {
+        if save {
+            var v = settings.wakeVariants
+            for w in trainingWords where !v.contains(w) { v.append(w) }
+            settings.wakeVariants = Array(v.suffix(16))
+        }
+        trainingActive = false
+        trainingListening = false
+        listener.stop()
+        setMode(.idle)
+    }
+
+    // MARK: Vida própria (ele mesmo decide puxar assunto)
+
+    private var autonomyInterval: TimeInterval {
+        switch settings.autonomy {
+        case 1: return 40 * 60
+        case 3: return 10 * 60
+        default: return 20 * 60
+        }
+    }
+
+    private func autonomyTick(_ now: Date) {
+        guard settings.autonomy > 0, appActive, !autonomyBusy, mode == .idle, !quiet, live == nil,
+              activeGame == nil, rps == nil, simon == nil, numberGame == nil, !trainingActive, photoCount == nil,
+              now.timeIntervalSince(lastActivity) > 4 * 60,
+              now.timeIntervalSince(lastAutonomy) > autonomyInterval * Double.random(in: 0.85...1.15) else { return }
+        lastAutonomy = now
+        let h = Calendar.current.component(.hour, from: now)
+        let present = now.timeIntervalSince(lastFaceSeen) < 180
+        let daytime = h >= 8 && h < 22
+        if !present || !daytime || !hasKey {
+            // Sem ninguém por perto: um passeio curtinho pela mesa ou só olhar em volta.
+            if daytime && robot.isReady && settings.allowMovement && settings.idleMoves && !stayMode && !robot.isExploring && Bool.random() {
+                robot.explore(for: 20)
+            } else {
+                idleLife()
+            }
+            return
+        }
+        autonomousMoment()
+    }
+
+    private func autonomousMoment() {
+        autonomyBusy = true
+        let once = OnceFlag()
+        let go: (Data?) -> Void = { [weak self] image in
+            guard once.take(), let self = self else { return }
+            let recent = self.autonomyLines.suffix(5).joined(separator: " | ")
+            let prompt = """
+            [MOMENTO ESPONTÂNEO: ninguém te chamou agora] Você tem vida própria e decide sozinho se fala algo. \
+            Escolha UMA coisa curta (1 ou 2 frases), natural e variada: comentar algo da imagem da câmera (se houver imagem), \
+            avisar de um compromisso que está chegando, sugerir beber água ou uma pausa se a pessoa está há muito tempo concentrada, \
+            puxar assunto sobre algo que você sabe que ela gosta, contar uma curiosidade rápida, ou comentar a hora do dia. \
+            Pode terminar com uma pergunta para conversar. Não repita estes assuntos recentes: \(recent.isEmpty ? "nenhum" : recent). \
+            Se não for um bom momento (por exemplo, a pessoa parece estar numa ligação), responda com fala vazia.
+            """
+            self.brain.ask(provider: self.settings.provider, key: self.settings.currentKey, model: self.settings.currentModel,
+                           system: self.systemPrompt(), history: Array(self.history.suffix(6)), user: prompt, image: image,
+                           search: false) { [weak self] result in
+                guard let self = self else { return }
+                self.autonomyBusy = false
+                guard case .success(let r) = result, self.mode == .idle, self.live == nil, !self.quiet else { return }
+                let speech = r.speech.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard speech.count > 3 else {
+                    self.idleLife()
+                    return
+                }
+                self.autonomyLines.append(speech)
+                if self.autonomyLines.count > 10 { self.autonomyLines.removeFirst() }
+                self.history.append(ChatTurn(fromUser: false, text: speech))
+                if self.settings.allowMovement && !self.stayMode, let g = LooiGesture.from(action: r.action), !g.movesBase {
+                    self.robot.play(g)
+                }
+                let asks = speech.hasSuffix("?")
+                if asks {
+                    // Fez uma pergunta: já fica ouvindo a resposta.
+                    self.afterSpeech = { [weak self] in
+                        guard let self = self else { return }
+                        if self.liveAvailable {
+                            let s = self.takeLiveSession()
+                            s.prepareAudio()
+                            self.listener.stop()
+                            self.beginLive(s, preroll: nil)
+                        } else if self.hasKey {
+                            self.conversation = true
+                            self.startListening()
+                        }
+                    }
+                }
+                self.say(speech, emotion: Emotion.from(portuguese: r.emotion), listenAfter: false)
+            }
+        }
+        if tracker.isRunning {
+            tracker.snapshot(maxSide: 640) { go($0) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { go(nil) }
+        } else {
+            go(nil)
         }
     }
 }

@@ -172,6 +172,10 @@ final class AppSettings: ObservableObject {
     @Published var liveModel: String { didSet { d.set(liveModel, forKey: "liveModel") } }
     /// Calibração do mapa: cm por segundo andando com velocidade 30.
     @Published var cmPerSec: Double { didSet { d.set(cmPerSec, forKey: "cmPerSec") } }
+    /// Jeitos que o reconhecimento escreve o nome na voz da pessoa (treino).
+    @Published var wakeVariants: [String] { didSet { d.set(wakeVariants, forKey: "wakeVariants") } }
+    /// Vida própria: 0 desligada, 1 pouca, 2 normal, 3 bastante.
+    @Published var autonomy: Int { didSet { d.set(autonomy, forKey: "autonomy") } }
 
     init() {
         let d = UserDefaults.standard
@@ -180,7 +184,14 @@ final class AppSettings: ObservableObject {
         personality = d.string(forKey: "personality") ?? AppSettings.defaultPersonality
 
         provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "") ?? .gemini
-        geminiModel = d.string(forKey: "geminiModel") ?? "gemini-3.5-flash-lite"
+        // 3.8: modelo padrão mais esperto (troca o padrão antigo uma vez).
+        let savedModel = d.string(forKey: "geminiModel") ?? ""
+        if savedModel.isEmpty || (savedModel == "gemini-3.5-flash-lite" && !d.bool(forKey: "v38.model")) {
+            geminiModel = "gemini-3.8-flash"
+        } else {
+            geminiModel = savedModel
+        }
+        d.set(true, forKey: "v38.model")
         openAIModel = d.string(forKey: "openAIModel") ?? "gpt-6-luna"
         geminiKey = Keychain.get("gemini")
         openAIKey = Keychain.get("openai")
@@ -213,7 +224,12 @@ final class AppSettings: ObservableObject {
         ttsModel = (savedTTS.isEmpty || !Voice.isModern(savedTTS)) ? Voice.defaultTTSModel : savedTTS
         webSearch = d.object(forKey: "webSearch") as? Bool ?? true
         homeShortcuts = d.stringArray(forKey: "homeShortcuts") ?? []
-        foodReactions = d.object(forKey: "foodReactions") as? Bool ?? true
+        // 3.8: reações de comer/beber desligadas por padrão (davam brinde toda hora).
+        if !d.bool(forKey: "v38.food") {
+            d.set(false, forKey: "foodReactions")
+            d.set(true, forKey: "v38.food")
+        }
+        foodReactions = d.object(forKey: "foodReactions") as? Bool ?? false
         soundEffects = d.object(forKey: "soundEffects") as? Bool ?? true
         spontaneous = d.object(forKey: "spontaneous") as? Bool ?? true
 
@@ -238,6 +254,8 @@ final class AppSettings: ObservableObject {
         liveMode = d.object(forKey: "liveMode") as? Bool ?? true
         liveModel = d.string(forKey: "liveModel") ?? "gemini-3.8-live"
         cmPerSec = d.object(forKey: "cmPerSec") as? Double ?? 8
+        wakeVariants = d.stringArray(forKey: "wakeVariants") ?? []
+        autonomy = d.object(forKey: "autonomy") as? Int ?? 2
     }
 
     var telegramReady: Bool {

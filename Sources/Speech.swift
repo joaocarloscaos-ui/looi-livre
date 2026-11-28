@@ -24,6 +24,8 @@ enum WakeWord {
     /// Aceitos sozinhos quando são a primeira palavra ouvida (o iPhone às vezes "come" o "Ok").
     static let aloneAtStart = ["looi", "lui", "loui", "louie", "loi"]
     /// Aceitos sozinhos em qualquer ponto da frase: "Looi, que horas são?".
+    /// Jeitos que o iPhone escreve o nome na SUA voz (aprendidos no treino) + nome personalizado.
+    static var learned: Set<String> = []
     static let aloneAnywhere: Set<String> = ["looi", "lui", "loui", "louie", "loi", "looy", "lowi", "luii", "lôi"]
 
     static func normalize(_ s: String) -> String {
@@ -79,7 +81,7 @@ enum WakeWord {
         if let first = tokens.first, aloneAtStart.contains(first.text) {
             lastWord = first.word
         }
-        for t in tokens where aloneAnywhere.contains(t.text) {
+        for t in tokens where aloneAnywhere.contains(t.text) || learned.contains(t.text) {
             lastWord = max(lastWord ?? -1, t.word)
         }
         var i = 0
