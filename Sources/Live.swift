@@ -40,7 +40,7 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         }
     }
     private var attempt = 0
-    private var flat = false
+    private var variant = 0
     private(set) var isReady = false
     private var closed = false
     private var closeReason: String?
@@ -80,11 +80,45 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: Início e fim
 
-    /// preroll: áudio dos últimos segundos (16 kHz, 16 bits) com o "Hey Looi" e o começo do pedido.
-    func start(preroll: Data?) {
-        self.preroll = preroll
-        startAudio()
+    private var connecting = false
+    private var audioPrepared = false
+    private(set) var activated = false
+
+    /// Só abre a conexão (fica pronta esperando o "Hey Looi").
+    func connectOnly() {
+        guard !connecting else { return }
+        connecting = true
         connect()
+    }
+
+    /// Prepara o microfone com cancelamento de eco (pode ser chamado antes de soltar o outro microfone).
+    func prepareAudio() {
+        guard !audioPrepared, !closed else { return }
+        audioPrepared = true
+        setupAudio()
+    }
+
+    /// Começa a conversa: liga microfone e alto-falante e manda o áudio guardado.
+    /// preroll: últimos segundos (16 kHz, 16 bits) com o "Hey Looi" e o começo do pedido.
+    func activate(preroll: Data?) {
+        guard !closed else { return }
+        activated = true
+        let ready = isReady
+        // O áudio guardado vai antes do microfone ao vivo (mesma fila, em ordem).
+        sendQueue.async {
+            self.preroll = preroll
+            if ready { self.flushNow() }
+        }
+        prepareAudio()
+        startEngine()
+        if !connecting {
+            connecting = true
+            connect()
+        }
+    }
+
+    func start(preroll: Data?) {
+        activate(preroll: preroll)
     }
 
     func stop() {
@@ -108,8 +142,8 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
 
     private func connect() {
         guard !closed else { return }
-        let model = models[min(attempt / 2, models.count - 1)]
-        flat = attempt % 2 == 1
+        let model = models[min(attempt / 3, models.count - 1)]
+        variant = attempt % 3
         let k = key.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? key
         guard let url = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=\(k)") else {
             finish("Endereço inválido")
@@ -124,7 +158,7 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         ws = task
         closeReason = nil
         task.resume()
-        send(setupMessage(model: model, flat: flat))
+        send(setupMessage(model: model, variant: variant))
         receive(task)
         let myAttempt = attempt
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -140,17 +174,20 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         urlSession?.invalidateAndCancel()
         urlSession = nil
         attempt += 1
-        if attempt < models.count * 2 {
+        if attempt < models.count * 3 {
             connect()
         } else {
             finish(reason)
         }
     }
 
-    private func setupMessage(model: String, flat: Bool) -> [String: Any] {
+    /// Variantes do pedido inicial (o formato mudou entre versões do Gemini Live).
+    private func setupMessage(model: String, variant: Int) -> [String: Any] {
         var setup: [String: Any] = ["model": "models/\(model)"]
-        let speech: [String: Any] = ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
-        if flat {
+        let speech: [String: Any] = variant == 1
+            ? ["voiceConfig": ["voice": voice]]
+            : ["voiceConfig": ["prebuiltVoiceConfig": ["voiceName": voice]]]
+        if variant == 2 {
             setup["responseModalities"] = ["AUDIO"]
             setup["speechConfig"] = speech
         } else {
@@ -162,7 +199,7 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         setup["outputAudioTranscription"] = [String: Any]()
         setup["realtimeInputConfig"] = [
             "automaticActivityDetection": [
-                "silenceDurationMs": 550,
+                "silenceDurationMs": 500,
                 "prefixPaddingMs": 200,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH"
             ]
@@ -219,7 +256,7 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         guard !closed else { return }
         if json["setupComplete"] != nil {
             isReady = true
-            flushPending()
+            if activated { flushPending() }
             onEvent?(.ready)
             return
         }
@@ -289,7 +326,7 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
 
     // MARK: Microfone
 
-    private func startAudio() {
+    private func setupAudio() {
         do {
             try AudioSessionHelper.activate()
             let input = engine.inputNode
@@ -341,6 +378,14 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
                 }
             }
             engine.prepare()
+        } catch {
+            finish("Não consegui abrir o microfone: \(error.localizedDescription)")
+        }
+    }
+
+    private func startEngine() {
+        guard !engineRunning, !closed else { return }
+        do {
             try engine.start()
             player.play()
             engineRunning = true
@@ -350,12 +395,15 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func stopAudio() {
-        guard engineRunning else { return }
-        engineRunning = false
-        player.stop()
+        guard audioPrepared else { return }
+        audioPrepared = false
+        if engineRunning {
+            engineRunning = false
+            player.stop()
+            engine.stop()
+        }
         engine.inputNode.removeTap(onBus: 0)
         engine.mainMixerNode.removeTap(onBus: 0)
-        engine.stop()
         if echoCancel { try? engine.inputNode.setVoiceProcessingEnabled(false) }
         playing = false
     }
@@ -379,8 +427,12 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func flushPending() {
-        sendQueue.async { [weak self] in
-            guard let self = self else { return }
+        sendQueue.async { [weak self] in self?.flushNow() }
+    }
+
+    /// Só na fila de envio.
+    private func flushNow() {
+        do {
             if let pre = self.preroll, !pre.isEmpty {
                 // Em pedaços de ~100 ms.
                 var i = 0

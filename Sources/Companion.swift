@@ -54,6 +54,14 @@ final class Companion: ObservableObject {
     private var liveModelText = ""
     @Published private(set) var liveActive = false
     @Published private(set) var liveStatus = ""
+    /// Conexão ao vivo já aberta, esperando o "Hey Looi".
+    private var warmLive: LiveSession?
+    private var warmCreatedAt = Date.distantPast
+    private var warmFailures = 0
+    private var lastWarmCheck = Date.distantPast
+    private var warmBackoff: TimeInterval = 0
+    private var nextWarmAt = Date.distantPast
+    @Published private(set) var liveWarmReady = false
     private var homeSyncWork: DispatchWorkItem?
 
     @Published private(set) var mode: BotMode = .idle
@@ -198,6 +206,7 @@ final class Companion: ObservableObject {
             appActive = false
             stopAlarm(byUser: false, quiet: true)
             endLive()
+            dropWarmLive()
             listener.stop()
             voice.stop()
             robot.stop()
@@ -311,11 +320,15 @@ final class Companion: ObservableObject {
         caption = ""
         face.show(.surprised, for: 0.35)
         setMode(.listening)
+        sfx.play(.tick, volume: 0.25)
         if liveAvailable {
-            // Pega o áudio desde o "Hey Looi" e passa para a conversa ao vivo.
-            let pre = listener.preroll.take(seconds: 2.5)
+            // Prepara o microfone ao vivo antes de soltar o atual (não perde nenhum pedaço da frase),
+            // e manda o áudio desde o "Hey Looi".
+            let session = takeLiveSession()
+            session.prepareAudio()
+            let pre = listener.preroll.take(seconds: 3.0)
             listener.stop()
-            startLive(preroll: pre)
+            beginLive(session, preroll: pre)
         }
     }
 
@@ -356,7 +369,10 @@ final class Companion: ObservableObject {
         case .idle:
             conversation = true
             if liveAvailable {
-                startLive(preroll: nil)
+                let session = takeLiveSession()
+                session.prepareAudio()
+                listener.stop()
+                beginLive(session, preroll: nil)
             } else {
                 startListening()
             }
@@ -773,6 +789,10 @@ final class Companion: ObservableObject {
         if now.timeIntervalSince(lastMinute) >= 60 {
             lastMinute = now
             minuteTick(now)
+        }
+        if now.timeIntervalSince(lastWarmCheck) >= 5 {
+            lastWarmCheck = now
+            keepLiveWarm()
         }
         guard mode == .idle, activeGame == nil, rps == nil, simon == nil, !alarmRinging, photoCount == nil else { return }
         if settings.sleepMinutes > 0 && now.timeIntervalSince(lastActivity) > settings.sleepMinutes * 60
@@ -2705,12 +2725,100 @@ extension Companion {
         return list
     }
 
-    private func startLive(preroll: Data?) {
+    private func makeLiveSession() -> LiveSession {
+        LiveSession(key: settings.geminiKey, models: liveModels, system: livePrompt(),
+                    voice: settings.geminiVoice, tools: liveTools())
+    }
+
+    /// Usa a conexão que já está aberta (rápido) ou cria uma nova.
+    private func takeLiveSession() -> LiveSession {
+        if let w = warmLive, w.isReady, Date().timeIntervalSince(warmCreatedAt) < 9 * 60 {
+            warmLive = nil
+            liveWarmReady = false
+            return w
+        }
+        dropWarmLive()
+        return makeLiveSession()
+    }
+
+    private func dropWarmLive() {
+        warmLive?.stop()
+        warmLive = nil
+        liveWarmReady = false
+    }
+
+    /// Mantém uma conexão ao vivo aberta enquanto o robô espera (renova a cada ~8 minutos).
+    private func keepLiveWarm() {
+        guard settings.liveMode, !liveFailed, appActive, live == nil, warmFailures < 3, Date() >= nextWarmAt,
+              !settings.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            if !settings.liveMode || settings.geminiKey.isEmpty { dropWarmLive() }
+            return
+        }
+        if let w = warmLive {
+            let age = Date().timeIntervalSince(warmCreatedAt)
+            if (w.isReady && age < 8 * 60) || (!w.isReady && age < 20) { return }
+            dropWarmLive()
+        }
+        let s = makeLiveSession()
+        s.onEvent = { [weak self, weak s] e in
+            guard let self = self, let s = s else { return }
+            if self.live === s {
+                self.liveEvent(e, s)
+            } else if self.warmLive === s {
+                self.warmEvent(e, s)
+            }
+        }
+        warmLive = s
+        warmCreatedAt = Date()
+        s.connectOnly()
+    }
+
+    private func warmEvent(_ e: LiveSession.Event, _ s: LiveSession) {
+        switch e {
+        case .ready:
+            warmFailures = 0
+            liveWarmReady = true
+            liveStatus = "Conversa ao vivo pronta (conexão aberta)."
+        case .closed(let error):
+            let wasReady = s.isReady
+            warmLive = nil
+            liveWarmReady = false
+            if wasReady {
+                // Se o servidor fecha conexões paradas logo, espera mais antes de reabrir (economiza).
+                if Date().timeIntervalSince(warmCreatedAt) < 120 {
+                    warmBackoff = min(600, max(30, warmBackoff * 2))
+                    nextWarmAt = Date().addingTimeInterval(warmBackoff)
+                } else {
+                    warmBackoff = 0
+                }
+            } else {
+                warmFailures += 1
+                if let err = error {
+                    liveStatus = "A conversa ao vivo não conectou: \(err)"
+                    if warmFailures >= 3 {
+                        liveFailed = true
+                        liveStatus += " Estou usando o modo normal."
+                    }
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func beginLive(_ session: LiveSession, preroll: Data?) {
         guard live == nil else { return }
         guard permissionsOK else {
+            session.stop()
             ensurePermissions { [weak self] ok in
                 guard let self = self else { return }
-                if ok { self.startLive(preroll: preroll) } else { self.startListening() }
+                if ok {
+                    let s = self.takeLiveSession()
+                    s.prepareAudio()
+                    self.beginLive(s, preroll: nil)
+                } else {
+                    self.startListening()
+                }
             }
             return
         }
@@ -2725,15 +2833,12 @@ extension Companion {
         liveAfter = []
         setMode(.listening)
         liveActive = true
-        refreshAgenda(force: false)
-        let session = LiveSession(key: settings.geminiKey, models: liveModels, system: livePrompt(),
-                                  voice: settings.geminiVoice, tools: liveTools())
         session.onEvent = { [weak self, weak session] e in
             guard let self = self, let s = session, self.live === s else { return }
             self.liveEvent(e, s)
         }
         live = session
-        session.start(preroll: preroll)
+        session.activate(preroll: preroll)
         armLiveIdle(15)
     }
 
@@ -2748,6 +2853,7 @@ extension Companion {
     private func finishLive() {
         liveIdleWork?.cancel()
         liveActive = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.keepLiveWarm() }
         conversation = false
         if !stickyCaption { caption = "" }
         if mode == .listening || mode == .speaking || mode == .thinking { setMode(.idle) }

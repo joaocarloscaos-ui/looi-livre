@@ -305,6 +305,13 @@ struct StatusChips: View {
             if bot.englishMode {
                 chip("character.bubble.fill", "English", .blue).onTapGesture { bot.setEnglish(false) }
             }
+            if settings.liveMode && !settings.geminiKey.isEmpty {
+                if bot.liveActive || bot.liveWarmReady {
+                    chip("bolt.fill", "ao vivo", .green)
+                } else if bot.liveStatus.contains("modo normal") {
+                    chip("tortoise.fill", "modo normal", .orange)
+                }
+            }
             if settings.kidMode {
                 chip("figure.and.child.holdinghands", "Criança", .pink)
             }
