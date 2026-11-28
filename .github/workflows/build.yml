@@ -53,6 +53,7 @@ jobs:
 
       - name: Guardar IPA
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: LooiLivre-ipa
           path: LooiLivre.ipa
