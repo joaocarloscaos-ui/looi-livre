@@ -49,7 +49,11 @@ final class Companion: ObservableObject {
     private var live: LiveSession?
     private var liveIdleWork: DispatchWorkItem?
     private var liveAfter: [() -> Void] = []
-    private var liveFailed = false
+    private var liveFailed = false {
+        didSet { if liveFailed && !oldValue { liveFailedAt = Date() } }
+    }
+    private var liveFailedAt = Date.distantPast
+    private var lastListenerComplaint = Date.distantPast
     private var liveUser = ""
     private var liveModelText = ""
     @Published private(set) var liveActive = false
@@ -161,7 +165,7 @@ final class Companion: ObservableObject {
         robot.onEvent = { [weak self] e in self?.robotEvent(e) }
         listener.onFinal = { [weak self] t in self?.heard(t) }
         listener.onNothing = { [weak self] in self?.nothingHeard() }
-        listener.onError = { [weak self] m in self?.say(m, emotion: .confused, listenAfter: false) }
+        listener.onError = { [weak self] m in self?.listenerProblem(m) }
         voice.onFinish = { [weak self] in self?.finishedSpeaking() }
         tracker.onFace = { [weak self] p in self?.faceUpdate(p) }
         listener.onWake = { [weak self] in self?.wakeHeard() }
@@ -512,7 +516,8 @@ final class Companion: ObservableObject {
         if search && Companion.looksCurrent(text) {
             question += "\n(Use a pesquisa do Google para responder com informação atualizada de hoje.)"
         }
-        brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
+        let model = settings.brainModel(hard: image != nil || Companion.isHard(text))
+        brain.ask(provider: settings.provider, key: settings.currentKey, model: model,
                   system: systemPrompt(), history: history, user: question, image: image, search: search) { [weak self] result in
             guard let self = self, self.mode == .thinking else { return }
             switch result {
@@ -524,11 +529,10 @@ final class Companion: ObservableObject {
                 self.respond(reply)
             case .failure(let error):
                 let spoken = (error as? BrainError)?.spoken ?? "Ops, não consegui pensar agora."
+                Diag.log("Resposta falhou: \(error.localizedDescription)")
                 self.briefingPending = false
                 self.conversation = false
                 self.say(spoken, emotion: .confused, listenAfter: false)
-                self.caption = error.localizedDescription
-                self.stickyCaption = true
             }
         }
     }
@@ -1095,10 +1099,12 @@ final class Companion: ObservableObject {
     private func robotEvent(_ e: LooiEvent) {
         switch e {
         case .connected:
+            Diag.log("Robô conectado")
             face.show(.happy, for: 2)
             robot.play(.center)
             react(["Conectado! Pronto pra ação.", "Oba, achei meu corpo!", "Oi! Já estou no meu robô."])
         case .disconnected:
+            Diag.log("Robô desconectado")
             face.show(.confused, for: 2)
         case .touchLeft, .touchRight:
             lastActivity = Date()
@@ -1386,8 +1392,11 @@ final class Companion: ObservableObject {
         brain.ask(provider: settings.provider, key: settings.currentKey, model: settings.currentModel,
                   system: systemPrompt(), history: [], user: "Diga oi em uma frase curta.", image: nil) { result in
             switch result {
-            case .success(let r): done("Funcionou! Resposta: \(r.speech)")
-            case .failure(let e): done("Não funcionou. \(e.localizedDescription)")
+            case .success(let r):
+                let t = String(format: "%.1f", Brain.lastSeconds)
+                done("Funcionou! (\(Brain.lastModel.isEmpty ? "ok" : Brain.lastModel), \(t) s) Resposta: \(r.speech)")
+            case .failure(let e):
+                done("Não funcionou. \((e as? BrainError)?.spoken ?? e.localizedDescription)")
             }
         }
     }
@@ -2715,8 +2724,7 @@ extension Companion {
     private func transcribeAndHear(_ wav: Data) {
         setMode(.thinking)
         caption = "Entendendo…"
-        let model = settings.geminiModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "gemini-3.5-flash-lite" : settings.geminiModel
+        let model = "gemini-3.5-flash-lite"
         brain.transcribe(key: settings.geminiKey, model: model, wav: wav, english: englishMode) { [weak self] text in
             guard let self = self, self.mode == .thinking else { return }
             if text.isEmpty {
@@ -2775,6 +2783,11 @@ extension Companion {
 
     /// Mantém uma conexão ao vivo aberta enquanto o robô espera (renova a cada ~8 minutos).
     private func keepLiveWarm() {
+        if liveFailed && Date().timeIntervalSince(liveFailedAt) > 30 * 60 {
+            // 4.0: tenta de novo sozinho de vez em quando (sem avisar), caso o problema tenha passado.
+            liveFailed = false
+            warmFailures = 0
+        }
         guard settings.liveMode, !liveFailed, appActive, live == nil, warmFailures < 3, Date() >= nextWarmAt,
               !settings.geminiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             if !settings.liveMode || settings.geminiKey.isEmpty { dropWarmLive() }
@@ -2802,6 +2815,7 @@ extension Companion {
     private func warmEvent(_ e: LiveSession.Event, _ s: LiveSession) {
         switch e {
         case .ready:
+            if warmFailures > 0 || liveStatus.isEmpty { Diag.log("Ao vivo conectou: \(s.connectedInfo)") }
             warmFailures = 0
             liveWarmReady = true
             liveStatus = "Conversa ao vivo funcionando: \(s.connectedInfo) (conexão aberta, esperando)."
@@ -2820,6 +2834,7 @@ extension Companion {
             } else {
                 warmFailures += 1
                 if let err = error {
+                    Diag.log("Ao vivo não conectou: \(err)")
                     liveStatus = "A conversa ao vivo não conectou: \(err)"
                     if warmFailures >= 2 {
                         liveFailed = true
@@ -2944,6 +2959,7 @@ extension Companion {
             live = nil
             if let err = error, !wasReady {
                 // Não conectou: usa o modo normal e avisa nos Ajustes.
+                Diag.log("Ao vivo não conectou: \(err)")
                 liveFailed = true
                 liveStatus = "A conversa ao vivo não conectou: \(err). Estou usando o modo normal."
                 liveIdleWork?.cancel()
@@ -2952,7 +2968,10 @@ extension Companion {
                 conversation = true
                 startListening()
             } else {
-                if let err = error { liveStatus = "A conversa ao vivo caiu: \(err)" }
+                if let err = error {
+                    Diag.log("Ao vivo caiu: \(err)")
+                    liveStatus = "A conversa ao vivo caiu: \(err)"
+                }
                 finishLive()
             }
         }
@@ -3381,6 +3400,14 @@ extension Companion {
     }
 
     private func autonomousMoment() {
+        // 4.0: a vida própria usa só o modelo rápido e tem limite por dia, para não gastar a cota da conversa.
+        let cap = settings.autonomy >= 3 ? 20 : (settings.autonomy == 1 ? 6 : 12)
+        let cheap = Quota.shared.chain(first: "gemini-3.5-flash-lite").first
+        guard settings.provider != .gemini || (cheap != nil && Quota.shared.count("autonomia") < cap) else {
+            idleLife()
+            return
+        }
+        Quota.shared.used("autonomia")
         autonomyBusy = true
         let once = OnceFlag()
         let go: (Data?) -> Void = { [weak self] image in
@@ -3394,7 +3421,8 @@ extension Companion {
             Pode terminar com uma pergunta para conversar. Não repita estes assuntos recentes: \(recent.isEmpty ? "nenhum" : recent). \
             Se não for um bom momento (por exemplo, a pessoa parece estar numa ligação), responda com fala vazia.
             """
-            self.brain.ask(provider: self.settings.provider, key: self.settings.currentKey, model: self.settings.currentModel,
+            self.brain.ask(provider: self.settings.provider, key: self.settings.currentKey,
+                           model: self.settings.provider == .gemini ? "gemini-3.5-flash-lite" : self.settings.currentModel,
                            system: self.systemPrompt(), history: Array(self.history.suffix(6)), user: prompt, image: image,
                            search: false) { [weak self] result in
                 guard let self = self else { return }
@@ -3436,5 +3464,56 @@ extension Companion {
         } else {
             go(nil)
         }
+    }
+}
+
+
+// MARK: - 4.0: estabilidade (menos erro na cara, relatório para corrigir)
+
+extension Companion {
+    /// Perguntas que valem o cérebro mais esperto (no modo Automático).
+    static func isHard(_ text: String) -> Bool {
+        let t = norm(text)
+        if t.count > 110 { return true }
+        let words = ["explica", "por que", "porque", "como funciona", "calcula", "quanto da", "quanto e ",
+                     "resum", "compar", "traduz", "analis", "o que voce acha", "me ajuda a", "me de ideias",
+                     "ideias de", "plano", "estrategia", "diferenca entre", "historia d", "conta uma historia",
+                     "pesquis", "noticia", "receita", "corrig"]
+        return words.contains { t.contains($0) }
+    }
+
+    /// Problema no microfone/reconhecimento: anota, e só fala se não tiver falado há pouco.
+    func listenerProblem(_ m: String) {
+        Diag.log("Ouvir: \(m)")
+        let now = Date()
+        if now.timeIntervalSince(lastListenerComplaint) > 180 {
+            lastListenerComplaint = now
+            say(m, emotion: .confused, listenAfter: false)
+        } else {
+            conversation = false
+            caption = ""
+            setMode(.idle)
+        }
+    }
+
+    /// Relatório para copiar e colar na conversa com o Claude (não tem nenhuma chave).
+    func diagnosticReport() -> String {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String ?? "?") + " (" + (info?["CFBundleVersion"] as? String ?? "?") + ")"
+        var lines: [String] = []
+        lines.append("RELATÓRIO LOOI LIVRE \(version) — \(Diag.time(Date()))")
+        lines.append("iOS \(UIDevice.current.systemVersion)")
+        lines.append("Cérebro: \(settings.provider == .gemini ? (settings.geminiModel.isEmpty ? "auto" : settings.geminiModel) : settings.openAIModel); último: \(Brain.lastModel.isEmpty ? "-" : Brain.lastModel) em \(String(format: "%.1f", Brain.lastSeconds)) s")
+        lines.append("Chave do Gemini: \(settings.geminiKey.isEmpty ? "NÃO colocada" : "colocada")")
+        lines.append("Uso hoje: \(Quota.shared.todayUsage)")
+        lines.append("Pausados: \(Quota.shared.pausedSummary)")
+        lines.append("Ao vivo: \(settings.liveMode ? "ligado" : "desligado"), modelo \(settings.liveModel); \(liveFailed ? "em modo normal" : (liveWarmReady ? "conexão pronta" : "sem conexão aberta"))")
+        if !liveStatus.isEmpty { lines.append("Status ao vivo: \(liveStatus)") }
+        lines.append("Voz: \(voice.lastInfo.isEmpty ? "-" : voice.lastInfo)")
+        lines.append("Ouvir: \(listener.status); ditado \(listener.dictationOff ? "DESLIGADO" : "ok")")
+        lines.append("Robô: \(robot.isReady ? "conectado" : "desconectado"); vida própria \(settings.autonomy)")
+        lines.append("— Últimos eventos —")
+        lines.append(contentsOf: Diag.recent.suffix(40))
+        return Diag.redact(lines.joined(separator: "\n"))
     }
 }

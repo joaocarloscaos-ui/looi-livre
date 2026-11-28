@@ -42,6 +42,10 @@ enum BrainError: LocalizedError {
     case http(Int, String)
     case empty
     case network(String)
+    /// 4.0: todos os modelos grátis já gastaram a cota de hoje.
+    case quota
+    /// 4.0: o Google disse que a chave não vale.
+    case badKey
 
     /// Frase curta para o robô falar.
     var spoken: String {
@@ -49,14 +53,14 @@ enum BrainError: LocalizedError {
         case .noKey: return "Ainda não tenho uma chave de inteligência artificial."
         case .http(let code, _):
             switch code {
-            case 400: return "A inteligência artificial recusou o pedido. Confira o nome do modelo nos ajustes."
-            case 401, 403: return "A chave da inteligência artificial parece inválida."
-            case 404: return "Não achei esse modelo de inteligência artificial. Confira o nome nos ajustes."
-            case 429: return "Atingi o limite de uso da inteligência artificial. Tente daqui a pouco."
-            default: return "A inteligência artificial deu um erro \(code)."
+            case 429: return "Usei toda a minha cota grátis por agora. Daqui a pouco eu volto."
+            case 401, 403: return "A minha chave do Google parece errada. Confira nos ajustes."
+            default: return "Deu um probleminha. Pode falar de novo?"
             }
         case .empty: return "Fiquei sem palavras. Pode repetir?"
         case .network: return "Estou sem internet, eu acho."
+        case .quota: return "Acabou a minha cota grátis de inteligência de hoje. Ela volta às \(Quota.resetHour)."
+        case .badKey: return "A minha chave do Google parece errada. Confira nos ajustes."
         }
     }
 
@@ -73,6 +77,9 @@ enum BrainError: LocalizedError {
 final class Brain {
     /// Motivo da última vez que a pesquisa/opções extras foram recusadas (para diagnóstico).
     static var lastFallbackReason = ""
+    /// 4.0: qual modelo respondeu por último e quanto demorou (para o relatório).
+    static var lastModel = ""
+    static var lastSeconds: TimeInterval = 0
 
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
@@ -104,14 +111,62 @@ final class Brain {
         case .openai:
             let full = openAIRequest(key: k, body: openAIBody(model: model, system: system, history: history, user: user, image: image, minimal: false))
             let minimal = openAIRequest(key: k, body: openAIBody(model: model, system: system, history: history, user: user, image: image, minimal: true))
-            send(full, retry: minimal, parse: Brain.parseOpenAI, completion: done)
+            send(full, retry: minimal, model: nil, parse: Brain.parseOpenAI) { result, _ in
+                if case .failure(let e) = result { Diag.log("Cérebro OpenAI \(model): \(e.localizedDescription)") }
+                done(result)
+            }
         case .gemini:
-            let full = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: false, search: search))
-            let minimal = geminiRequest(key: k, model: model, body: geminiBody(system: system, history: history, user: user, image: image, minimal: true, search: false))
-            send(full, retry: minimal, parse: { json in
-                info.grounded = Brain.wasGrounded(json)
-                return Brain.parseGemini(json)
-            }, completion: done)
+            // 4.0: se um modelo estourar a cota ou falhar, passa sozinho para o próximo.
+            let models = Quota.shared.chain(first: model)
+            guard !models.isEmpty else {
+                Diag.log("Cérebro: todos os modelos estão pausados (\(Quota.shared.pausedSummary))")
+                completion(.failure(BrainError.quota))
+                return
+            }
+            askGemini(models: models, index: 0, key: k, system: system, history: history, user: user,
+                      image: image, search: search, info: info, lastError: nil, done: done)
+        }
+    }
+
+    private func askGemini(models: [String], index: Int, key: String, system: String, history: [ChatTurn],
+                           user: String, image: Data?, search: Bool, info: SearchInfo, lastError: Error?,
+                           done: @escaping (Result<String, Error>) -> Void) {
+        guard index < models.count else {
+            if let b = lastError as? BrainError, case .http(let code, _) = b, code != 429 {
+                done(.failure(b))
+            } else if let b = lastError as? BrainError, case .network = b {
+                done(.failure(b))
+            } else {
+                done(.failure(BrainError.quota))
+            }
+            return
+        }
+        let model = models[index]
+        let full = geminiRequest(key: key, model: model, body: geminiBody(model: model, system: system, history: history, user: user, image: image, minimal: false, search: search))
+        let minimal = geminiRequest(key: key, model: model, body: geminiBody(model: model, system: system, history: history, user: user, image: image, minimal: true, search: false))
+        let started = Date()
+        send(full, retry: minimal, model: model, parse: { json in
+            info.grounded = Brain.wasGrounded(json)
+            return Brain.parseGemini(json)
+        }) { [weak self] result, verdict in
+            guard let self = self else { return }
+            switch result {
+            case .success:
+                Quota.shared.used(model)
+                Brain.lastModel = model
+                Brain.lastSeconds = Date().timeIntervalSince(started)
+                done(result)
+            case .failure(let e):
+                Diag.log("Cérebro \(model): \(e.localizedDescription)")
+                if verdict == .tryNext {
+                    self.askGemini(models: models, index: index + 1, key: key, system: system, history: history,
+                                   user: user, image: image, search: search, info: info, lastError: e, done: done)
+                } else if verdict == .badKey {
+                    done(.failure(BrainError.badKey))
+                } else {
+                    done(.failure(e))
+                }
+            }
         }
     }
 
@@ -170,11 +225,28 @@ final class Brain {
 
     // MARK: Google Gemini
 
-    private func geminiBody(system: String, history: [ChatTurn], user: String, image: Data?, minimal: Bool, search: Bool) -> [String: Any] {
-        var contents: [[String: Any]] = history.map { turn in
-            ["role": turn.fromUser ? "user" : "model", "parts": [["text": turn.text]]]
+    private func geminiBody(model: String = "", system: String, history: [ChatTurn], user: String, image: Data?, minimal: Bool, search: Bool) -> [String: Any] {
+        // 4.0: junta falas seguidas do mesmo lado e começa sempre pela pessoa (os modelos novos recusam o resto).
+        var merged: [(user: Bool, text: String)] = []
+        for turn in history {
+            let t = turn.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { continue }
+            if merged.isEmpty && !turn.fromUser { continue }
+            if let last = merged.last, last.user == turn.fromUser {
+                merged[merged.count - 1].text += "\n" + t
+            } else {
+                merged.append((user: turn.fromUser, text: t))
+            }
         }
-        var parts: [[String: Any]] = [["text": user]]
+        var userText = user
+        if let last = merged.last, last.user {
+            userText = last.text + "\n" + user
+            merged.removeLast()
+        }
+        var contents: [[String: Any]] = merged.map { turn in
+            ["role": turn.user ? "user" : "model", "parts": [["text": turn.text]]]
+        }
+        var parts: [[String: Any]] = [["text": userText]]
         if let img = image {
             parts.append(["inlineData": ["mimeType": "image/jpeg", "data": img.base64EncodedString()]])
         }
@@ -186,7 +258,11 @@ final class Brain {
         if !minimal {
             // Com pesquisa, não força o modo JSON (alguns modelos não aceitam os dois juntos);
             // o robô extrai o JSON do texto de qualquer jeito.
-            var config: [String: Any] = ["temperature": 0.9, "maxOutputTokens": 2000]
+            // 4.0: modelos Gemini 3 ignoram "temperature"; no 3.8 Flash, pensar pouco deixa a resposta bem mais rápida.
+            var config: [String: Any] = ["maxOutputTokens": 4000]
+            if model.contains("3.8-flash") && !model.contains("lite") {
+                config["thinkingConfig"] = ["thinkingLevel": "low"]
+            }
             if !search { config["responseMimeType"] = "application/json" }
             body["generationConfig"] = config
         }
@@ -222,30 +298,45 @@ final class Brain {
 
     // MARK: Envio
 
-    private func send(_ req: URLRequest, retry: URLRequest?, parse: @escaping ([String: Any]) -> String,
-                      completion: @escaping (Result<String, Error>) -> Void) {
+    /// Faz o pedido. `model` (só no Gemini) liga o controle de cota: em erro, diz se vale tentar outro modelo.
+    private func send(_ req: URLRequest, retry: URLRequest?, model: String?, parse: @escaping ([String: Any]) -> String,
+                      completion: @escaping (Result<String, Error>, Quota.Verdict) -> Void) {
         session.dataTask(with: req) { data, response, error in
             if let error = error {
-                DispatchQueue.main.async { completion(.failure(BrainError.network(error.localizedDescription))) }
+                let ns = error as NSError
+                // Demorou demais: vale tentar o modelo seguinte (mais rápido). Sem internet: não adianta.
+                let verdict: Quota.Verdict = (ns.code == NSURLErrorTimedOut && model != nil) ? .tryNext : .giveUp
+                if verdict == .tryNext, let m = model {
+                    Quota.shared.block(m, until: Date().addingTimeInterval(120), reason: "demorou demais")
+                }
+                DispatchQueue.main.async { completion(.failure(BrainError.network(error.localizedDescription)), verdict) }
                 return
             }
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
             let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any] ?? [:]
             if (code == 400 || code == 403 || code == 429), let retry = retry {
                 // Alguns modelos/contas não aceitam as opções extras (ex.: pesquisa): tenta no modo simples.
                 let msg = ((json["error"] as? [String: Any])?["message"] as? String) ?? "erro \(code)"
                 Brain.lastFallbackReason = "Erro \(code): \(msg)"
-                self.send(retry, retry: nil, parse: parse, completion: completion)
+                self.send(retry, retry: nil, model: model, parse: parse, completion: completion)
                 return
             }
             guard (200..<300).contains(code) else {
                 let message = ((json["error"] as? [String: Any])?["message"] as? String) ?? "sem detalhes"
-                DispatchQueue.main.async { completion(.failure(BrainError.http(code, message))) }
+                var verdict: Quota.Verdict = .giveUp
+                if let m = model {
+                    verdict = Quota.shared.handle(model: m, code: code, body: raw)
+                } else if code == 401 {
+                    verdict = .badKey
+                }
+                DispatchQueue.main.async { completion(.failure(BrainError.http(code, message)), verdict) }
                 return
             }
             let text = parse(json)
             DispatchQueue.main.async {
-                completion(text.isEmpty ? .failure(BrainError.empty) : .success(text))
+                // Resposta vazia (às vezes por filtro do modelo): o próximo modelo pode responder.
+                completion(text.isEmpty ? .failure(BrainError.empty) : .success(text), text.isEmpty && model != nil ? .tryNext : .giveUp)
             }
         }.resume()
     }
@@ -268,14 +359,33 @@ final class Brain {
             "contents": [["role": "user", "parts": parts]],
             "generationConfig": ["temperature": 0, "maxOutputTokens": 400]
         ]
-        let req = geminiRequest(key: k, model: model, body: body)
-        session.dataTask(with: req) { data, response, _ in
+        transcribeTry(models: Quota.shared.chain(first: model), index: 0, key: k, body: body, completion: completion)
+    }
+
+    private func transcribeTry(models: [String], index: Int, key: String, body: [String: Any], completion: @escaping (String) -> Void) {
+        guard index < models.count else {
+            DispatchQueue.main.async { completion("") }
+            return
+        }
+        let model = models[index]
+        let req = geminiRequest(key: key, model: model, body: body)
+        session.dataTask(with: req) { [weak self] data, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             var text = ""
             if code == 200, let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any] {
+                Quota.shared.used(model)
                 text = Brain.parseGemini(json).trimmingCharacters(in: .whitespacesAndNewlines)
                 text = text.trimmingCharacters(in: CharacterSet(charactersIn: "\"“”"))
                 if text == "-" || text.count < 2 { text = "" }
+            } else if error == nil {
+                let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
+                Diag.log("Transcrição \(model): erro \(code) \(raw.prefix(160))")
+                if Quota.shared.handle(model: model, code: code, body: raw) == .tryNext {
+                    self?.transcribeTry(models: models, index: index + 1, key: key, body: body, completion: completion)
+                    return
+                }
+            } else if let e = error {
+                Diag.log("Transcrição \(model): \(e.localizedDescription)")
             }
             let result = text
             DispatchQueue.main.async { completion(result) }

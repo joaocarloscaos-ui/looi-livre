@@ -625,7 +625,24 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
         attemptTTS(text: text, key: key, model: model, modern: Voice.isModern(model), tries: 0, done: done)
     }
 
+    /// 4.0: os dois modelos de voz têm cotas separadas; se um acabar, tenta o outro.
+    static func otherTTS(_ model: String) -> String {
+        model == defaultTTSModel ? "gemini-3.8-flash-tts" : defaultTTSModel
+    }
+
     private func attemptTTS(text: String, key: String, model: String, modern: Bool, tries: Int, done: @escaping (Data?) -> Void) {
+        if Quota.shared.isBlocked(model) {
+            let other = Voice.otherTTS(model)
+            if tries < 2 && !Quota.shared.isBlocked(other) {
+                attemptTTS(text: text, key: key, model: other, modern: true, tries: tries + 1, done: done)
+                return
+            }
+            DispatchQueue.main.async {
+                self.lastInfo = "Voz do iPhone (a cota grátis da voz do Gemini acabou; volta às \(Quota.resetHour))"
+                done(nil)
+            }
+            return
+        }
         let m = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? model
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(m):generateContent") else {
             done(nil)
@@ -657,6 +674,7 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
             let json = (try? JSONSerialization.jsonObject(with: data ?? Data())) as? [String: Any]
             if code == 200, let audio = Voice.extractAudio(json) {
+                Quota.shared.used(model)
                 DispatchQueue.main.async {
                     self.lastInfo = "Voz do Gemini (\(model))"
                     done(audio)
@@ -664,17 +682,19 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
                 return
             }
             let msg = ((json?["error"] as? [String: Any])?["message"] as? String) ?? error?.localizedDescription ?? "sem áudio"
-            if tries < 2 {
-                if (code == 404 || msg.lowercased().contains("not found") || msg.lowercased().contains("deprecated"))
-                    && model != Voice.defaultTTSModel {
-                    self.attemptTTS(text: text, key: key, model: Voice.defaultTTSModel, modern: true, tries: tries + 1, done: done)
-                    return
-                }
-                if code == 400 {
-                    self.attemptTTS(text: text, key: key, model: model, modern: !modern, tries: tries + 1, done: done)
+            let raw = String(data: data ?? Data(), encoding: .utf8) ?? ""
+            if tries < 2 && code == 400 && !raw.lowercased().contains("quota") && !msg.lowercased().contains("not found") {
+                self.attemptTTS(text: text, key: key, model: model, modern: !modern, tries: tries + 1, done: done)
+                return
+            }
+            if code != 0 && Quota.shared.handle(model: model, code: code, body: raw) == .tryNext && tries < 2 {
+                let other = Voice.otherTTS(model)
+                if !Quota.shared.isBlocked(other) {
+                    self.attemptTTS(text: text, key: key, model: other, modern: true, tries: tries + 1, done: done)
                     return
                 }
             }
+            Diag.log("Voz \(model): \(code == 0 ? "sem conexão" : "erro \(code)") \(msg.prefix(140))")
             let info = "Voz do iPhone (a do Gemini falhou: \(code == 0 ? "sem conexão" : "erro \(code)") \(msg))"
             DispatchQueue.main.async {
                 self.lastInfo = info

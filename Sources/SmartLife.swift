@@ -281,6 +281,7 @@ final class SmartLife: ObservableObject {
             } else {
                 outcome = .fail(SmartLife.explain(json?["code"] ?? code, json?["msg"] as? String))
             }
+            if case .fail(let why) = outcome, !again { Diag.log("Smart Life \(path.prefix(60)): \(why)") }
             DispatchQueue.main.async {
                 if again {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {

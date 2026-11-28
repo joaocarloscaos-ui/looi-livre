@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFoundation
 
 struct SettingsView: View {
@@ -15,6 +16,8 @@ struct SettingsView: View {
     @State private var telegramBusy = false
     @State private var smartStatus = ""
     @State private var showTraining = false
+    @State private var copied = false
+    @State private var diagTick = 0
 
     private let voices = Voice.portugueseVoices()
 
@@ -23,6 +26,7 @@ struct SettingsView: View {
             Form {
                 aiSection
                 liveSection
+                diagSection
                 wakeSection
                 robotSection
                 Section("Personalidade") {
@@ -70,13 +74,17 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                 Picker("Cérebro", selection: $s.geminiModel) {
-                    Text("Rápido (3.5 Flash-Lite)").tag("gemini-3.5-flash-lite")
-                    Text("Esperto (3.8 Flash) — recomendado").tag("gemini-3.8-flash")
-                    Text("Máximo (Gemini 4 Argon) — mais lento").tag("gemini-4-argon")
-                    if !["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon"].contains(s.geminiModel) {
+                    Text("Automático (recomendado)").tag("auto")
+                    Text("Sempre rápido (3.5 Flash-Lite)").tag("gemini-3.5-flash-lite")
+                    Text("Sempre esperto (3.8 Flash, 20 por dia grátis)").tag("gemini-3.8-flash")
+                    Text("Máximo (Gemini 4 Argon, precisa de faturamento)").tag("gemini-4-argon")
+                    if !["auto", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon"].contains(s.geminiModel) {
                         Text(s.geminiModel).tag(s.geminiModel)
                     }
                 }
+                Text("Na chave grátis do Google, o 3.8 Flash só aceita 20 pedidos por dia; o Flash-Lite aceita 500 e é mais rápido. No Automático, as perguntas difíceis e as com câmera vão para o 3.8 Flash enquanto der, e o resto vai no Flash-Lite. Se um modelo acabar a cota, ele passa sozinho para outro.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
                 Link("Pegar chave grátis no Google AI Studio", destination: URL(string: "https://aistudio.google.com/apikey")!)
             } else {
                 SecureField("Cole aqui a chave da OpenAI (sk-...)", text: $s.openAIKey)
@@ -122,6 +130,44 @@ struct SettingsView: View {
             Text("Inteligência artificial")
         } footer: {
             Text("A chave fica guardada só neste iPhone. O Gemini tem uma faixa gratuita com limites; a OpenAI cobra por uso (defina um limite de gasto no site dela).")
+        }
+    }
+
+    private var diagSection: some View {
+        Section {
+            Text("Hoje: " + Quota.shared.todayUsage)
+                .font(.footnote)
+            if Quota.shared.pausedSummary != "nenhum" {
+                Text("Pausados: " + Quota.shared.pausedSummary)
+                    .font(.footnote)
+                    .foregroundColor(.orange)
+            }
+            if !Diag.recent.isEmpty {
+                Text(Diag.recent.suffix(6).joined(separator: "\n"))
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .id(diagTick)
+            }
+            Button(copied ? "✅ Copiado! Cole na conversa com o Claude" : "📋 Copiar relatório de problemas") {
+                UIPasteboard.general.string = bot.diagnosticReport()
+                copied = true
+            }
+            Button("Liberar os modelos pausados e tentar de novo") {
+                Quota.shared.unblockAll()
+                bot.retryLive()
+                diagTick += 1
+            }
+            .font(.footnote)
+            Button("Limpar o relatório") {
+                Diag.clear()
+                copied = false
+                diagTick += 1
+            }
+            .font(.footnote)
+        } header: {
+            Text("Relatório de problemas")
+        } footer: {
+            Text("Quando algo der errado, toque em \"Copiar relatório\" e cole na conversa com o Claude. O relatório não leva nenhuma chave nem senha.")
         }
     }
 

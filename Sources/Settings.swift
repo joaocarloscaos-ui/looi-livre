@@ -186,12 +186,21 @@ final class AppSettings: ObservableObject {
         provider = AIProvider(rawValue: d.string(forKey: "provider") ?? "") ?? .gemini
         // 3.8: modelo padrão mais esperto (troca o padrão antigo uma vez).
         let savedModel = d.string(forKey: "geminiModel") ?? ""
+        var model = savedModel
         if savedModel.isEmpty || (savedModel == "gemini-3.5-flash-lite" && !d.bool(forKey: "v38.model")) {
-            geminiModel = "gemini-3.8-flash"
-        } else {
-            geminiModel = savedModel
+            model = "auto"
         }
         d.set(true, forKey: "v38.model")
+        // 4.0: o 3.8 Flash grátis só aguenta 20 pedidos por dia; o "Automático" usa ele nas perguntas
+        // difíceis e o Flash-Lite (500 por dia, mais rápido) no resto.
+        if !d.bool(forKey: "v40.model") {
+            if model == "gemini-3.8-flash" || model == "gemini-3.5-flash-lite" {
+                model = "auto"
+            }
+            d.set(true, forKey: "v40.model")
+        }
+        d.set(model, forKey: "geminiModel")
+        geminiModel = model
         openAIModel = d.string(forKey: "openAIModel") ?? "gpt-6-luna"
         geminiKey = Keychain.get("gemini")
         openAIKey = Keychain.get("openai")
@@ -268,8 +277,20 @@ final class AppSettings: ObservableObject {
 
     var currentModel: String {
         let m = (provider == .gemini ? geminiModel : openAIModel).trimmingCharacters(in: .whitespacesAndNewlines)
+        if provider == .gemini && (m.isEmpty || m == "auto") { return "gemini-3.5-flash-lite" }
         if !m.isEmpty { return m }
         return provider == .gemini ? "gemini-3.5-flash-lite" : "gpt-6-luna"
+    }
+
+    /// 4.0: no "Automático", pergunta difícil (ou com câmera) vai para o 3.8 Flash enquanto a cota do dia deixa.
+    func brainModel(hard: Bool) -> String {
+        guard provider == .gemini else { return currentModel }
+        let m = geminiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard m.isEmpty || m == "auto" else { return m }
+        if hard && Quota.shared.count(Quota.smart) < Quota.smartBudget && !Quota.shared.isBlocked(Quota.smart) {
+            return Quota.smart
+        }
+        return "gemini-3.5-flash-lite"
     }
 
     func addMemory(_ fact: String) {
