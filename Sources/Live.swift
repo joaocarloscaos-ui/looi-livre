@@ -334,6 +334,10 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
             do {
                 try input.setVoiceProcessingEnabled(true)
                 echoCancel = true
+                if #available(iOS 17.0, *) {
+                    input.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
+                }
             } catch {
                 echoCancel = false
             }
@@ -387,6 +391,10 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         guard !engineRunning, !closed else { return }
         do {
             try engine.start()
+            player.volume = 1
+            engine.mainMixerNode.outputVolume = 1
+            // Com cancelamento de eco o iPhone usa o volume de "ligação": força o alto-falante.
+            try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker)
             player.play()
             engineRunning = true
         } catch {
@@ -475,7 +483,9 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         guard let buf = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: AVAudioFrameCount(samples.count)),
               let ch = buf.floatChannelData?[0] else { return }
         buf.frameLength = AVAudioFrameCount(samples.count)
-        for i in 0..<samples.count { ch[i] = samples[i] }
+        // Mais volume (com limitador suave para não distorcer).
+        let g = gain
+        for i in 0..<samples.count { ch[i] = LiveSession.limit(samples[i] * g) }
         if !playing {
             playing = true
             turnDone = false
@@ -503,6 +513,16 @@ final class LiveSession: NSObject, URLSessionWebSocketDelegate {
         playing = false
         sendQueue.async { [weak self] in self?.mutedUntil = Date().addingTimeInterval(0.25) }
         onEvent?(.speaking(false))
+    }
+
+    /// Ganho da voz ao vivo (o cancelamento de eco deixa a voz mais baixa).
+    var gain: Float { echoCancel ? 2.6 : 1.6 }
+
+    static func limit(_ x: Float) -> Float {
+        let a = abs(x)
+        if a <= 0.8 { return x }
+        let y = 0.8 + (1 - exp(-(a - 0.8) * 5)) * 0.19
+        return x < 0 ? -y : y
     }
 
     /// Para a voz na hora (você interrompeu ou tocou na tela).

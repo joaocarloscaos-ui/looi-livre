@@ -690,15 +690,65 @@ final class Voice: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAu
             guard let inline = (p["inlineData"] as? [String: Any]) ?? (p["inline_data"] as? [String: Any]),
                   let b64 = inline["data"] as? String,
                   let bytes = Data(base64Encoded: b64), !bytes.isEmpty else { continue }
-            if bytes.count > 12 && bytes.prefix(4) == Data("RIFF".utf8) { return bytes }
+            if bytes.count > 44 && bytes.prefix(4) == Data("RIFF".utf8) {
+                if let (pcm, rate) = pcmFromWAV(bytes) { return wav(louder(pcm), rate: rate) }
+                return bytes
+            }
             let mime = (inline["mimeType"] as? String) ?? (inline["mime_type"] as? String) ?? ""
             var rate = 24000
             if let range = mime.range(of: "rate=") {
                 rate = Int(mime[range.upperBound...].prefix { $0.isNumber }) ?? 24000
             }
-            return wav(bytes, rate: rate)
+            return wav(louder(bytes), rate: rate)
         }
         return nil
+    }
+
+    /// Tira o áudio PCM 16 bits de um WAV (se for 16 bits, mono).
+    static func pcmFromWAV(_ d: Data) -> (Data, Int)? {
+        let b = [UInt8](d)
+        guard b.count > 44 else { return nil }
+        func u32(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 | Int(b[i + 2]) << 16 | Int(b[i + 3]) << 24 }
+        func u16(_ i: Int) -> Int { Int(b[i]) | Int(b[i + 1]) << 8 }
+        var i = 12
+        var rate = 24000
+        var bits = 16
+        var channels = 1
+        while i + 8 <= b.count {
+            let id = String(bytes: b[i..<(i + 4)], encoding: .ascii) ?? ""
+            let size = u32(i + 4)
+            if id == "fmt " && i + 24 <= b.count {
+                channels = u16(i + 10)
+                rate = u32(i + 12)
+                bits = u16(i + 22)
+            } else if id == "data" {
+                guard bits == 16, channels == 1 else { return nil }
+                let start = i + 8
+                let end = min(b.count, start + size)
+                return (Data(b[start..<end]), rate)
+            }
+            i += 8 + size + (size % 2)
+        }
+        return nil
+    }
+
+    /// Normaliza o volume da fala (pico perto do máximo, ganho até 4x).
+    static func louder(_ pcm: Data) -> Data {
+        let n = pcm.count / 2
+        guard n > 0 else { return pcm }
+        var samples = [Int16](repeating: 0, count: n)
+        _ = samples.withUnsafeMutableBytes { pcm.copyBytes(to: $0) }
+        var peak: Int32 = 1
+        for s in samples { peak = max(peak, abs(Int32(Int16(littleEndian: s)))) }
+        let g = min(4.0, 0.92 * 32767 / Double(peak))
+        guard g > 1.05 else { return pcm }
+        var out = Data(capacity: n * 2)
+        for s in samples {
+            let v = Double(Int16(littleEndian: s)) * g
+            var o = Int16(max(-32767, min(32767, v))).littleEndian
+            withUnsafeBytes(of: &o) { out.append(contentsOf: $0) }
+        }
+        return out
     }
 
     private func play(wavData: Data) -> Bool {
